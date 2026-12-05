@@ -1,0 +1,31 @@
+# AudioPilot
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Node / Frontend
+node_modules
+dist
+dist-ssr
+*.local
+release
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/WixTools
+src-tauri/gen/schemas/
+
+# Local DB / Models / Secrets
+*.db
+*.db-wal
+*.db-shm
+*.aup3
+*.aup4
+*.wav
+*.ogg
+.env
+.env.*
+models/*.onnx
+models/*.bin
