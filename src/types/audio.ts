@@ -289,3 +289,53 @@ export type AiPipelineEvent =
       recording_id: string;
       error: string;
     };
+
+export interface QwenModelOption {
+  id: string;
+  label: string;
+  protocol: "http" | "realtime";
+  desc: string;
+}
+
+export const QWEN_MODEL_OPTIONS: QwenModelOption[] = [
+  {
+    id: "qwen3.8-omni-flash",
+    label: "qwen3.8-omni-flash",
+    protocol: "http",
+    desc: "HTTP 多模态直连（稳、快，支持思考开关）",
+  },
+  {
+    id: "qwen-audio-3.1-realtime-plus",
+    label: "qwen-audio-3.1-realtime-plus",
+    protocol: "realtime",
+    desc: "Realtime WebSocket 实时语音旗舰模型",
+  },
+  {
+    id: "qwen3.8-omni-flash-realtime",
+    label: "qwen3.8-omni-flash-realtime",
+    protocol: "realtime",
+    desc: "Realtime WebSocket 全模态轻量实时模型",
+  },
+  {
+    id: "qwen-audio-3.1-realtime-flash",
+    label: "qwen-audio-3.1-realtime-flash",
+    protocol: "realtime",
+    desc: "Realtime WebSocket 实时语音高速模型",
+  },
+  {
+    id: "qwen3.5-omni-plus",
+    label: "qwen3.5-omni-plus",
+    protocol: "http",
+    desc: "HTTP 多模态直连（Plus）",
+  },
+  {
+    id: "qwen3.5-omni-flash",
+    label: "qwen3.5-omni-flash",
+    protocol: "http",
+    desc: "HTTP 多模态直连（Flash）",
+  },
+];
+
+export function isQwenRealtimeModel(model?: string | null): boolean {
+  return (model ?? "").trim().toLowerCase().includes("realtime");
+}

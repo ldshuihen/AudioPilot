@@ -10,7 +10,7 @@ use crate::ai::asr_cascade::AsrCascadeProvider;
 use crate::ai::deepseek::DeepSeekProvider;
 use crate::ai::native_audio::NativeAudioProvider;
 use crate::ai::provider::{AiReplyProvider, AutoReplyRequest, HistoryTurn, ReplyStreamEvent};
-use crate::ai::qwen::QwenOmniProvider;
+use crate::ai::qwen::{is_qwen_realtime_model, QwenOmniProvider};
 use crate::ai::resume::ResumeStore;
 use crate::ai::secrets::{SecretSlot, SecretStore};
 use crate::ai::skills::{compose_full_system_prompt, SkillStore};
@@ -196,8 +196,11 @@ impl AiPipeline {
         };
 
         // 2. Trim excess trailing silence & encode WAV / Opus
+        // Qwen Realtime WebSocket models require uncompressed 16 kHz PCM16 (WAV), not Ogg/Opus.
+        let use_opus = config.prefer_opus_encoding
+            && !(config.ai_mode == AiMode::Qwen && is_qwen_realtime_model(&config.qwen_model));
         let trimmed = trim_trailing_samples(&samples_16k, completed.trim_trailing_samples, 3200);
-        let encoded = encode_for_ai(trimmed, VAD_SAMPLE_RATE, config.prefer_opus_encoding)?;
+        let encoded = encode_for_ai(trimmed, VAD_SAMPLE_RATE, use_opus)?;
 
         // 3. Load session metadata & handle keep-history vs single-turn auto-replace mode
         let session = self.repo.get_session(&completed.session_id)?;

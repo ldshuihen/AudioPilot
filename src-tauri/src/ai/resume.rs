@@ -12,7 +12,7 @@ use tracing::info;
 
 use crate::ai::deepseek::resolve_deepseek_api_model;
 use crate::ai::native_audio::truncate_err;
-use crate::ai::qwen::resolve_qwen_chat_model;
+use crate::ai::qwen::resolve_qwen_text_llm_model;
 use crate::ai::secrets::{SecretSlot, SecretStore};
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
@@ -494,7 +494,7 @@ fn resolve_text_llm_endpoint(
                     "未配置 Qwen API Key，请先在「设置 -> OS 安全凭据库」填写 Qwen API Key".into(),
                 ));
             }
-            let api_model = resolve_qwen_chat_model(&config.qwen_model);
+            let api_model = resolve_qwen_text_llm_model(&config.qwen_model);
             let url = format!(
                 "{}/chat/completions",
                 config.qwen_base_url.trim_end_matches('/')

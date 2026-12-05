@@ -859,15 +859,18 @@ button:disabled {
   inset: 0;
   background: rgba(3, 6, 14, 0.75);
   backdrop-filter: blur(4px);
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   z-index: 100;
   padding: 20px;
 }
 
 .modal-card {
-  width: min(780px, 100%);
-  max-height: 88vh;
+  width: min(820px, 94vw);
+  height: min(680px, 86vh);
+  min-height: min(680px, 86vh);
+  max-height: min(680px, 86vh);
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -883,20 +886,27 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-shrink: 0;
 }
 
 .modal-tabs {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   padding: 10px 20px 0;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .modal-tab {
-  padding: 8px 14px;
+  padding: 8px 12px;
   font-size: 13px;
   color: var(--text-secondary);
   border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .modal-tab.active {
@@ -906,11 +916,18 @@ button:disabled {
 }
 
 .modal-body {
+  flex: 1 1 0;
+  min-height: 0;
   padding: 18px 20px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.modal-body > * {
+  flex-shrink: 0;
 }
 
 .modal-footer {
@@ -919,6 +936,7 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-shrink: 0;
 }
 
 .field-grid {

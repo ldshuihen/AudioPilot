@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -20,13 +20,15 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type {
-  AppConfig,
-  LocalServiceHealth,
-  ResumeProfile,
-  SecretStatus,
-  SkillRecord,
-  UpsertSkillInput,
+import {
+  isQwenRealtimeModel,
+  QWEN_MODEL_OPTIONS,
+  type AppConfig,
+  type LocalServiceHealth,
+  type ResumeProfile,
+  type SecretStatus,
+  type SkillRecord,
+  type UpsertSkillInput,
 } from "../types/audio";
 
 export type SettingsTabKey = "ai" | "resume" | "skills" | "vad" | "secrets" | "tts";
@@ -172,6 +174,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [editingSkill, setEditingSkill] = useState<UpsertSkillInput | null>(null);
   const [skillEnableNow, setSkillEnableNow] = useState(true);
+  const modalBodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (modalBodyRef.current) {
+      modalBodyRef.current.scrollTop = 0;
+    }
+  }, [tab]);
 
   useEffect(() => {
     setDraft(config);
@@ -247,7 +256,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body" ref={modalBodyRef}>
           {tab === "ai" && (
             <>
               <div
@@ -354,7 +363,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setDraft({ ...draft, ai_mode: e.target.value as AppConfig["ai_mode"] })
                     }
                   >
-                    <option value="qwen">Qwen 通义千问全链路（qwen3.8-omni-flash + qwen-audio-3.1-tts-flash）</option>
+                    <option value="qwen">Qwen 通义千问全链路（qwen3.8-omni-flash / qwen-audio-3.1-realtime-plus）</option>
                     <option value="deep_seek">DeepSeek 全链路（/v1/tools/asr + DeepSeek-V4.1-Flash-1017）</option>
                     <option value="native_audio">路线 A：原生多模态音频直连（Gemini / GPT-4o Audio）</option>
                     <option value="asr_cascade">路线 B：ASR 转写 + 文本 LLM 级联（支持全离线）</option>
@@ -380,28 +389,119 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {draft.ai_mode === "qwen" ? (
                   <>
-                    <div className="field">
-                      <label>Qwen 多模态语音理解模型</label>
-                      <input
-                        className="input-control"
-                        list="qwen-omni-models"
-                        value={draft.qwen_model}
-                        onChange={(e) => setDraft({ ...draft, qwen_model: e.target.value })}
-                      />
+                    <div className="field full">
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 8,
+                        }}
+                      >
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span>Qwen 语音对话模型</span>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              fontWeight: 600,
+                              background: isQwenRealtimeModel(draft.qwen_model)
+                                ? "rgba(56, 189, 248, 0.16)"
+                                : "rgba(52, 211, 153, 0.15)",
+                              color: isQwenRealtimeModel(draft.qwen_model)
+                                ? "#7dd3fc"
+                                : "#6ee7b7",
+                              border: isQwenRealtimeModel(draft.qwen_model)
+                                ? "1px solid rgba(56, 189, 248, 0.4)"
+                                : "1px solid rgba(52, 211, 153, 0.35)",
+                            }}
+                          >
+                            {isQwenRealtimeModel(draft.qwen_model)
+                              ? "Realtime WebSocket"
+                              : "HTTP 多模态直连"}
+                          </span>
+                        </label>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {QWEN_MODEL_OPTIONS.slice(0, 4).map((opt) => {
+                            const active = draft.qwen_model.trim() === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                className="icon-chip"
+                                title={opt.desc}
+                                onClick={() => setDraft({ ...draft, qwen_model: opt.id })}
+                                style={
+                                  active
+                                    ? {
+                                        borderColor: "rgba(56, 189, 248, 0.7)",
+                                        background: "rgba(56, 189, 248, 0.18)",
+                                        color: "#e0f2fe",
+                                        fontWeight: 600,
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {active ? <Check size={10} /> : null}
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <select
+                          className="select-control"
+                          style={{ flex: "1 1 260px" }}
+                          value={
+                            QWEN_MODEL_OPTIONS.some((o) => o.id === draft.qwen_model.trim())
+                              ? draft.qwen_model.trim()
+                              : "__custom__"
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== "__custom__") {
+                              setDraft({ ...draft, qwen_model: e.target.value });
+                            }
+                          }}
+                        >
+                          {QWEN_MODEL_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label} — {opt.desc}
+                            </option>
+                          ))}
+                          {!QWEN_MODEL_OPTIONS.some((o) => o.id === draft.qwen_model.trim()) && (
+                            <option value="__custom__">
+                              自定义模型：{draft.qwen_model || "(未填写)"}
+                            </option>
+                          )}
+                        </select>
+                        <input
+                          className="input-control"
+                          style={{ flex: "1 1 200px" }}
+                          list="qwen-omni-models"
+                          placeholder="或直接输入自定义 Qwen 模型名"
+                          value={draft.qwen_model}
+                          onChange={(e) => setDraft({ ...draft, qwen_model: e.target.value })}
+                        />
+                      </div>
                       <datalist id="qwen-omni-models">
-                        <option value="qwen3.8-omni-flash" />
-                        <option value="qwen3.5-omni-flash" />
-                        <option value="qwen3.5-omni-plus" />
-                        <option value="qwen3-omni-flash" />
+                        {QWEN_MODEL_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id} />
+                        ))}
                       </datalist>
                       <span className="field-hint">
-                        单次直连理解语音输入；语音播报由 TTS 标签页的 qwen-audio-3.1-tts-flash 承担
+                        {isQwenRealtimeModel(draft.qwen_model)
+                          ? "Realtime 模型将自动通过 DashScope WebSocket (/api-ws/v1/realtime) 流式发送 16kHz PCM 语音并接收回复；简历分析等纯文本任务会自动回退到 qwen3.8-omni-flash"
+                          : "单次 HTTP 多模态直连（/chat/completions）理解语音输入；语音播报由 TTS 标签页的 qwen-audio-3.1-tts-flash 承担"}
                       </span>
                     </div>
                     <div className="field">
                       <label>深度思考（enable_thinking）</label>
                       <select
                         className="select-control"
+                        disabled={isQwenRealtimeModel(draft.qwen_model)}
                         value={draft.qwen_enable_thinking ? "true" : "false"}
                         onChange={(e) =>
                           setDraft({ ...draft, qwen_enable_thinking: e.target.value === "true" })
@@ -410,14 +510,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <option value="false">关闭（语音对话首字最快，推荐）</option>
                         <option value="true">开启（复杂问题深度推理）</option>
                       </select>
+                      {isQwenRealtimeModel(draft.qwen_model) && (
+                        <span className="field-hint">
+                          Realtime WebSocket 模型不适用 HTTP enable_thinking 参数
+                        </span>
+                      )}
                     </div>
-                    <div className="field full">
-                      <label>DashScope 兼容接口 Base URL</label>
+                    <div className="field">
+                      <label>DashScope Base URL（兼容 HTTP 或自定义 wss://）</label>
                       <input
                         className="input-control"
                         value={draft.qwen_base_url}
                         onChange={(e) => setDraft({ ...draft, qwen_base_url: e.target.value })}
                       />
+                      <span className="field-hint">
+                        默认 https://dashscope.aliyuncs.com/compatible-mode/v1；Realtime 模式会自动推导 wss://.../api-ws/v1/realtime，也可直接填专属地域域名
+                      </span>
                     </div>
                   </>
                 ) : draft.ai_mode === "deep_seek" ? (

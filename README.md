@@ -28,7 +28,9 @@
 - **原生「另存为」导出与空间回收**：支持系统原生保存对话框导出 16-bit PCM / 32-bit float WAV；删除音频时自动执行 SQLite `wal_checkpoint(TRUNCATE)` + `VACUUM` 立即释放磁盘空间。
 
 ### 3. 多路线大模型流式回复 (`src-tauri/src/ai/`)
-- **Qwen Omni（推荐）**：直连通义千问多模态音频模型（如 `qwen3.8-omni-flash`），单次请求直接理解语音并 SSE 流式输出。
+- **Qwen 通义千问（推荐，支持一键切换双协议模型）**：
+  - **HTTP 多模态直连**：`qwen3.8-omni-flash`、`qwen3.5-omni-plus` 等（`/chat/completions` 单次直连理解语音并 SSE 流式输出）。
+  - **Realtime WebSocket 实时语音**：`qwen-audio-3.1-realtime-plus`、`qwen3.8-omni-flash-realtime`、`qwen-audio-3.1-realtime-flash`（自动走 DashScope `/api-ws/v1/realtime` 发送 16kHz PCM16 音频并实时接收字幕与流式回复，主顶栏与设置页均可一键切换）。
 - **DeepSeek 端到端预设**：支持 DeepSeek ASR + `DeepSeek-V4.1-Flash` / `V4-Pro` 流式回复与可调 `reasoning_effort`。
 - **原生多模态音频直连**：支持 Google Gemini（如 `gemini-2.5-flash`）/ OpenAI GPT-4o Audio。
 - **ASR + LLM 级联 & 一键全离线**：兼容 OpenAI Whisper / Groq / 本地 `whisper-server` + OpenAI / DeepSeek / 本地 **Ollama**，内置本地 Ollama 与 FFmpeg 健康探测。

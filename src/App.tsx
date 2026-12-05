@@ -27,26 +27,28 @@ import { LevelMeter } from "./components/LevelMeter";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsModal, type SettingsTabKey } from "./components/SettingsModal";
 import { formatDuration, WaveformCanvas } from "./components/WaveformCanvas";
-import type {
-  AiPipelineEvent,
-  AppConfig,
-  AudioDeviceInfo,
-  AudioSourceType,
-  EngineStatusSnapshot,
-  LevelMeterSnapshot,
-  LocalServiceHealth,
-  MessageRecord,
-  OverlayState,
-  PlaybackStateSnapshot,
-  RecordingRecord,
-  RecoveredRecording,
-  ResumeProfile,
-  SecretStatus,
-  SessionRecord,
-  SkillRecord,
-  TriggerMode,
-  VadTelemetryPayload,
-  WaveformPeak,
+import {
+  isQwenRealtimeModel,
+  QWEN_MODEL_OPTIONS,
+  type AiPipelineEvent,
+  type AppConfig,
+  type AudioDeviceInfo,
+  type AudioSourceType,
+  type EngineStatusSnapshot,
+  type LevelMeterSnapshot,
+  type LocalServiceHealth,
+  type MessageRecord,
+  type OverlayState,
+  type PlaybackStateSnapshot,
+  type RecordingRecord,
+  type RecoveredRecording,
+  type ResumeProfile,
+  type SecretStatus,
+  type SessionRecord,
+  type SkillRecord,
+  type TriggerMode,
+  type VadTelemetryPayload,
+  type WaveformPeak,
 } from "./types/audio";
 
 const EMPTY_METER: LevelMeterSnapshot = {
@@ -1039,6 +1041,44 @@ export const App: React.FC = () => {
                 : "Skills"}
             </button>
 
+            {config?.ai_mode === "qwen" && (
+              <select
+                className="select-control"
+                aria-label="快速切换 Qwen 模型"
+                title="快速切换 Qwen 语音模型（HTTP 多模态直连 / Realtime WebSocket）"
+                disabled={isCapturing}
+                value={config.qwen_model}
+                onChange={async (e) => {
+                  const nextModel = e.target.value;
+                  await persistConfigPatch({ qwen_model: nextModel });
+                  showNotice(
+                    "info",
+                    `已切换 Qwen 模型：${nextModel}（${
+                      isQwenRealtimeModel(nextModel) ? "Realtime WebSocket" : "HTTP 多模态直连"
+                    }）`
+                  );
+                }}
+                style={{
+                  maxWidth: 230,
+                  padding: "5px 8px",
+                  fontSize: 12,
+                  borderColor: isQwenRealtimeModel(config.qwen_model)
+                    ? "rgba(56, 189, 248, 0.55)"
+                    : "var(--border)",
+                  color: isQwenRealtimeModel(config.qwen_model) ? "#7dd3fc" : "var(--text-primary)",
+                }}
+              >
+                {QWEN_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.protocol === "realtime" ? "Realtime" : "HTTP"})
+                  </option>
+                ))}
+                {!QWEN_MODEL_OPTIONS.some((opt) => opt.id === config.qwen_model) && (
+                  <option value={config.qwen_model}>{config.qwen_model}</option>
+                )}
+              </select>
+            )}
+
             <button
               className="btn-ghost"
               onClick={() => {
@@ -1048,7 +1088,7 @@ export const App: React.FC = () => {
             >
               <Settings size={13} />
               {config?.ai_mode === "qwen"
-                ? `${config.qwen_model} + ${config.qwen_tts_model}`
+                ? "设置"
                 : config?.ai_mode === "deep_seek"
                   ? config.deepseek_model
                   : config?.ai_mode === "native_audio"
