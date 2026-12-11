@@ -12,7 +12,7 @@ use tracing::{info, warn};
 
 use crate::audio::engine::EnginePhase;
 use crate::commands::{
-    compute_overlay_top_center, OVERLAY_DEFAULT_HEIGHT, OVERLAY_DEFAULT_WIDTH,
+    compute_overlay_top_center_with_width, resolved_overlay_base_size,
 };
 use crate::state::AppState;
 
@@ -79,7 +79,38 @@ pub fn run() {
                         return;
                     }
 
-                    // Global hotkey 3: Alt+Shift+R toggles recording
+                    // Global hotkey 3: Fixed Quick Q&A instant trigger shortcuts (e.g. Alt+1..Alt+9)
+                    let qa_cfg = state.quick_qa_store.snapshot();
+                    for rule in qa_cfg.rules {
+                        let hk = rule.hotkey.trim();
+                        if hk.is_empty()
+                            || rule.answer.trim().is_empty()
+                            || (!rule.enabled && !rule.show_quick_button)
+                        {
+                            continue;
+                        }
+                        if hk.parse::<Shortcut>().ok().as_ref() == Some(shortcut) {
+                            let sid = state
+                                .active_session_id
+                                .read()
+                                .map(|s| s.clone())
+                                .unwrap_or_default();
+                            let pipeline = state.ai_pipeline.clone();
+                            let ui_tx = state.ai_event_tx.clone();
+                            let title = rule.title.clone();
+                            info!("Global Quick Q&A shortcut '{}' triggered rule '{}'", hk, title);
+                            tauri::async_runtime::spawn(async move {
+                                let _ = pipeline.trigger_quick_qa(&sid, rule, cfg, ui_tx).await;
+                            });
+                            return;
+                        }
+                    }
+
+                    // Global hotkey 4: Alt+Shift+R toggles recording
+                    let record_shortcut = cfg.hotkey_toggle_record.trim().parse::<Shortcut>().ok();
+                    if record_shortcut.as_ref() != Some(shortcut) {
+                        return;
+                    }
                     let cur = state.audio_engine.status_snapshot();
                     if cur.phase == EnginePhase::Idle {
                         state.ai_pipeline.cancel_active();
@@ -183,19 +214,21 @@ pub fn run() {
                 info!("Registered force-cut shortcut '{}'", force_cut_hotkey);
             }
 
+            sync_quick_qa_hotkeys(&handle, &app_state);
+
             // Build top-center transparent floating Desktop Overlay HUD window
             let initial_scale = cfg.overlay_scale.clamp(0.6, 1.8);
-            let (ov_x, ov_y) = compute_overlay_top_center(&handle, initial_scale);
+            let (base_w, base_h) = resolved_overlay_base_size(&cfg);
+            let init_w = base_w * initial_scale as f64;
+            let init_h = base_h * initial_scale as f64;
+            let (ov_x, ov_y) = compute_overlay_top_center_with_width(&handle, init_w);
             match WebviewWindowBuilder::new(
                 app,
                 "overlay",
                 WebviewUrl::App("index.html?window=overlay".into()),
             )
             .title("AudioPilot 浮窗")
-            .inner_size(
-                OVERLAY_DEFAULT_WIDTH * initial_scale as f64,
-                OVERLAY_DEFAULT_HEIGHT * initial_scale as f64,
-            )
+            .inner_size(init_w, init_h)
             .position(ov_x, ov_y)
             .decorations(false)
             .transparent(true)
@@ -276,7 +309,10 @@ pub fn run() {
             commands::set_overlay_click_through,
             commands::set_overlay_scale,
             commands::set_overlay_maximized,
+            commands::set_overlay_show_question,
             commands::set_overlay_opacity,
+            commands::get_overlay_bounds,
+            commands::set_overlay_bounds,
             commands::reset_overlay_position,
             commands::get_skills_dir,
             commands::list_skills,
@@ -289,6 +325,10 @@ pub fn run() {
             commands::analyze_resume_profile,
             commands::enhance_resume_content,
             commands::export_enhanced_resume,
+            commands::get_quick_qa_config,
+            commands::save_quick_qa_config,
+            commands::test_quick_qa_match,
+            commands::trigger_quick_qa,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running AudioPilot Tauri application");
@@ -312,6 +352,69 @@ fn normalize_force_cut_hotkey(configured: &str) -> String {
     }
 }
 
+/// Synchronizes global shortcuts registered for active Quick Q&A rules (e.g. `Alt+1`..`Alt+9`).
+/// Safely unregisters previously registered QA shortcuts without touching core app shortcuts.
+pub fn sync_quick_qa_hotkeys(app: &tauri::AppHandle, state: &AppState) {
+    let cfg = state.current_config();
+    let reserved: Vec<Option<Shortcut>> = vec![
+        cfg.hotkey_toggle_record.trim().parse::<Shortcut>().ok(),
+        normalize_click_through_hotkey(&cfg.hotkey_toggle_click_through)
+            .parse::<Shortcut>()
+            .ok(),
+        normalize_force_cut_hotkey(&cfg.hotkey_force_cut)
+            .parse::<Shortcut>()
+            .ok(),
+    ];
+
+    let mut reg_guard = match state.registered_qa_hotkeys.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    for old_hk in reg_guard.drain(..) {
+        let _ = app.global_shortcut().unregister(old_hk.as_str());
+    }
+
+    let qa_cfg = state.quick_qa_store.snapshot();
+    let mut seen_shortcuts: Vec<Shortcut> = Vec::new();
+    for rule in qa_cfg.rules {
+        let hk = rule.hotkey.trim();
+        if hk.is_empty()
+            || rule.answer.trim().is_empty()
+            || (!rule.enabled && !rule.show_quick_button)
+        {
+            continue;
+        }
+        let Ok(parsed) = hk.parse::<Shortcut>() else {
+            warn!("Ignoring invalid Quick Q&A shortcut '{}' on rule '{}'", hk, rule.title);
+            continue;
+        };
+        if reserved.iter().any(|r| r.as_ref() == Some(&parsed)) || seen_shortcuts.contains(&parsed) {
+            warn!(
+                "Skipping conflicting Quick Q&A shortcut '{}' on rule '{}'",
+                hk, rule.title
+            );
+            continue;
+        }
+        match app.global_shortcut().register(hk) {
+            Ok(()) => {
+                info!(
+                    "Registered Quick Q&A global shortcut '{}' for '{}'",
+                    hk, rule.title
+                );
+                seen_shortcuts.push(parsed);
+                reg_guard.push(hk.to_string());
+            }
+            Err(e) => {
+                warn!(
+                    "Could not register Quick Q&A shortcut '{}' for '{}': {}",
+                    hk, rule.title, e
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +428,13 @@ mod tests {
         let parsed_cut = "Alt+Shift+S".parse::<Shortcut>();
         assert!(parsed_cut.is_ok(), "Alt+Shift+S must parse as a valid Tauri Shortcut");
         assert_eq!(normalize_force_cut_hotkey(""), "Alt+Shift+S");
+
+        for idx in 1..=9 {
+            let hk = format!("Alt+{idx}");
+            assert!(
+                hk.parse::<Shortcut>().is_ok(),
+                "{hk} must parse as a valid Quick Q&A shortcut"
+            );
+        }
     }
 }

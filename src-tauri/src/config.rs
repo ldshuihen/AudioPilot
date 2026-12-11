@@ -112,8 +112,11 @@ pub struct AppConfig {
     pub overlay_enabled: bool,
     pub overlay_hide_on_capture: bool,
     pub overlay_click_through: bool,
+    pub overlay_show_question: bool,
     pub overlay_opacity: f32,
     pub overlay_scale: f32,
+    pub overlay_width: Option<f64>,
+    pub overlay_height: Option<f64>,
     pub hotkey_toggle_click_through: String,
 
     // Import / Export settings
@@ -176,8 +179,11 @@ impl Default for AppConfig {
             overlay_enabled: true,
             overlay_hide_on_capture: false,
             overlay_click_through: false,
+            overlay_show_question: true,
             overlay_opacity: 0.62,
             overlay_scale: 1.0,
+            overlay_width: None,
+            overlay_height: None,
             hotkey_toggle_click_through: "Ctrl+Shift+P".to_string(),
 
             last_export_dir: None,

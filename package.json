@@ -1,7 +1,7 @@
 {
   "name": "audiopilot",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Audacity-inspired low-latency audio recording engine with VAD auto-stop and streaming LLM auto-reply",
   "type": "module",
   "scripts": {

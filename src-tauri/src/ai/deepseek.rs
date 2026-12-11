@@ -3,9 +3,11 @@ use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::ai::native_audio::{stream_openai_sse, truncate_err};
+use crate::ai::native_audio::{stream_openai_sse, stream_openai_sse_hit_only, truncate_err};
 use crate::ai::provider::{AiReplyProvider, AutoReplyRequest, ReplyStreamEvent};
+use crate::audio::encoder::EncodedAudio;
 use crate::error::{AppError, AppResult};
+use tokio_util::sync::CancellationToken;
 
 /// Maps human-readable DeepSeek snapshot names (e.g. `DeepSeek-V4.1-Flash-1017`)
 /// to the official DeepSeek API model identifier (`deepseek-flash`).
@@ -34,6 +36,61 @@ pub struct DeepSeekProvider {
     api_key: String,
 }
 
+/// Reusable DeepSeek `/tools/asr` speech-to-text helper (also used by Quick Q&A pre-check interception).
+pub async fn transcribe_deepseek_asr(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    audio: &EncodedAudio,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    if api_key.trim().is_empty() {
+        return Err(AppError::Ai(
+            "未配置 DeepSeek API Key（请在「设置 -> OS 安全凭据库」填写 DeepSeek API Key）"
+                .into(),
+        ));
+    }
+
+    let url = format!("{}/tools/asr", base_url.trim_end_matches('/'));
+    let filename = format!("recording.{}", audio.format.file_extension());
+    let file_part = Part::bytes(audio.bytes.clone())
+        .file_name(filename)
+        .mime_str(audio.format.mime_type())
+        .map_err(|e| AppError::Ai(format!("Invalid MIME type: {e}")))?;
+
+    // DeepSeek /v1/tools/asr only requires multipart `file` and auto-detects 20+ languages
+    let form = Form::new().part("file", file_part);
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = client
+            .post(&url)
+            .bearer_auth(api_key)
+            .multipart(form)
+            .send() => res?,
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Ai(format!(
+            "DeepSeek ASR error ({status}): {}",
+            truncate_err(&text)
+        )));
+    }
+
+    let body_text = resp.text().await?;
+    let val: Value = serde_json::from_str(&body_text)
+        .map_err(|e| AppError::Ai(format!("Invalid DeepSeek ASR JSON: {e}")))?;
+
+    Ok(val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
 impl DeepSeekProvider {
     pub fn new(
         client: Client,
@@ -52,52 +109,14 @@ impl DeepSeekProvider {
     }
 
     async fn transcribe(&self, req: &AutoReplyRequest) -> AppResult<String> {
-        if self.api_key.trim().is_empty() {
-            return Err(AppError::Ai(
-                "未配置 DeepSeek API Key（请在「设置 -> OS 安全凭据库」填写 DeepSeek API Key）"
-                    .into(),
-            ));
-        }
-
-        let url = format!("{}/tools/asr", self.base_url);
-        let filename = format!("recording.{}", req.audio.format.file_extension());
-        let file_part = Part::bytes(req.audio.bytes.clone())
-            .file_name(filename)
-            .mime_str(req.audio.format.mime_type())
-            .map_err(|e| AppError::Ai(format!("Invalid MIME type: {e}")))?;
-
-        // DeepSeek /v1/tools/asr only requires multipart `file` and auto-detects 20+ languages
-        let form = Form::new().part("file", file_part);
-
-        let resp = tokio::select! {
-            _ = req.cancel.cancelled() => return Err(AppError::Cancelled),
-            res = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .multipart(form)
-                .send() => res?,
-        };
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(AppError::Ai(format!(
-                "DeepSeek ASR error ({status}): {}",
-                truncate_err(&text)
-            )));
-        }
-
-        let body_text = resp.text().await?;
-        let val: Value = serde_json::from_str(&body_text)
-            .map_err(|e| AppError::Ai(format!("Invalid DeepSeek ASR JSON: {e}")))?;
-
-        Ok(val
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string())
+        transcribe_deepseek_asr(
+            &self.client,
+            &self.base_url,
+            &self.api_key,
+            &req.audio,
+            &req.cancel,
+        )
+        .await
     }
 }
 
@@ -113,17 +132,26 @@ impl AiReplyProvider for DeepSeekProvider {
     }
 
     async fn stream_reply(&self, req: AutoReplyRequest) -> AppResult<()> {
-        // 1. Transcribe audio via DeepSeek /v1/tools/asr
-        let transcript = self.transcribe(&req).await?;
-        if transcript.is_empty() {
-            return Err(AppError::Ai(
-                "DeepSeek ASR 未识别到有效语音内容（可能为静音），已跳过回复".into(),
-            ));
-        }
-
-        let _ = req
-            .event_tx
-            .send(ReplyStreamEvent::TranscriptReady(transcript.clone()));
+        // 1. Reuse pre-transcribed text from Quick Q&A pre-check if present, otherwise call DeepSeek ASR
+        let transcript = if let Some(pre) = req
+            .pre_transcribed
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            pre.to_string()
+        } else {
+            let t = self.transcribe(&req).await?;
+            if t.is_empty() {
+                return Err(AppError::Ai(
+                    "DeepSeek ASR 未识别到有效语音内容（可能为静音），已跳过回复".into(),
+                ));
+            }
+            let _ = req
+                .event_tx
+                .send(ReplyStreamEvent::TranscriptReady(t.clone()));
+            t
+        };
 
         // 2. Stream reply from DeepSeek-V4.1-Flash-1017 (`deepseek-flash`)
         let api_model = resolve_deepseek_api_model(&self.configured_model);
@@ -178,7 +206,11 @@ impl AiReplyProvider for DeepSeekProvider {
             )));
         }
 
-        stream_openai_sse(resp, req.cancel, req.event_tx).await
+        if req.quick_qa_inline_enabled {
+            stream_openai_sse_hit_only(resp, req.cancel, req.event_tx).await
+        } else {
+            stream_openai_sse(resp, req.cancel, req.event_tx).await
+        }
     }
 }
 
@@ -269,6 +301,8 @@ mod tests {
             },
             system_prompt: "简洁回复".into(),
             history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
             cancel: CancellationToken::new(),
             event_tx: tx,
         };

@@ -3,6 +3,7 @@ pub mod deepseek;
 pub mod native_audio;
 pub mod pipeline;
 pub mod provider;
+pub mod quick_qa;
 pub mod qwen;
 pub mod resume;
 pub mod secrets;

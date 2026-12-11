@@ -180,11 +180,57 @@ export interface AppConfig {
   overlay_enabled: boolean;
   overlay_hide_on_capture: boolean;
   overlay_click_through: boolean;
+  overlay_show_question: boolean;
   overlay_opacity: number;
   overlay_scale: number;
+  overlay_width?: number | null;
+  overlay_height?: number | null;
   hotkey_toggle_click_through: string;
   last_export_dir?: string | null;
   last_import_dir?: string | null;
+}
+
+export interface QuickQaRule {
+  id: string;
+  title: string;
+  trigger_description: string;
+  keywords: string[];
+  answer: string;
+  enabled: boolean;
+  show_quick_button: boolean;
+  hotkey: string;
+  max_question_chars: number;
+  priority: number;
+}
+
+export interface QuickQaButtonItem {
+  id: string;
+  title: string;
+  hotkey: string;
+}
+
+export interface QuickQaConfig {
+  auto_match_enabled: boolean;
+  match_mode: "semantic_router" | "semantic_inline" | "keyword_asr" | string;
+  asr_precheck_mode: string;
+  rules: QuickQaRule[];
+}
+
+export interface QuickQaMatchResult {
+  rule: QuickQaRule;
+  matched_expression: string;
+  normalized_question: string;
+}
+
+export interface OverlayBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  work_x: number;
+  work_y: number;
+  work_width: number;
+  work_height: number;
 }
 
 export interface OverlayState {
@@ -192,11 +238,14 @@ export interface OverlayState {
   enabled: boolean;
   hide_on_capture: boolean;
   click_through: boolean;
+  show_question: boolean;
   opacity: number;
   scale: number;
   maximized?: boolean;
   hotkey_toggle_click_through: string;
   model_name: string | null;
+  last_recording_id?: string | null;
+  quick_buttons?: QuickQaButtonItem[];
   user_transcript: string | null;
   reply_content: string;
   status: "idle" | "streaming" | "done" | "cancelled" | "error";
@@ -272,6 +321,7 @@ export type AiPipelineEvent =
       session_id: string;
       assistant_message_id: string;
       full_text: string;
+      model_name?: string;
       ttft_ms: number | null;
       total_ms: number;
       prompt_tokens: number | null;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { formatDuration } from "../components/WaveformCanvas";
 import { LevelMeter } from "../components/LevelMeter";
 import { ChatStreamView } from "../components/ChatStreamView";
@@ -87,14 +87,21 @@ describe("AudioPilot UI Components", () => {
     expect(screen.getByText(/首字 420ms/)).toBeTruthy();
   });
 
-  it("renders OverlayHud with zoom, opacity, screen-share hide, and click-through controls", () => {
+  it("renders OverlayHud with zoom, question toggle, opacity, screen-share hide, and click-through controls", () => {
     render(<OverlayHud />);
     expect(screen.getByText("AudioPilot")).toBeTruthy();
     expect(screen.getByLabelText("缩小浮窗")).toBeTruthy();
     expect(screen.getByLabelText("放大浮窗")).toBeTruthy();
     expect(screen.getByText("100%")).toBeTruthy();
     expect(screen.getByText("62%")).toBeTruthy();
+    const qBtn = screen.getByLabelText("隐藏提问内容");
+    expect(qBtn).toBeTruthy();
+    fireEvent.click(qBtn);
+    expect(screen.getByLabelText("显示提问内容")).toBeTruthy();
     expect(screen.getByText("共享隐藏")).toBeTruthy();
     expect(screen.getByText("穿透")).toBeTruthy();
+    expect(screen.getByLabelText("向下拉伸调整浮窗高度")).toBeTruthy();
+    expect(screen.getByLabelText("向右拉伸调整浮窗宽度")).toBeTruthy();
+    expect(screen.getByLabelText("右下角拉伸调整浮窗宽高")).toBeTruthy();
   });
 });

@@ -11,9 +11,17 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{info, warn};
 
-use crate::ai::native_audio::{stream_openai_sse, truncate_err};
-use crate::ai::provider::{AiReplyProvider, AutoReplyRequest, HistoryTurn, ReplyStreamEvent};
+use crate::ai::native_audio::{
+    stream_openai_sse, stream_openai_sse_hit_only, stream_openai_sse_with_transcript_split,
+    truncate_err,
+};
+use crate::ai::provider::{
+    AiReplyProvider, AutoReplyRequest, HistoryTurn, ReplyStreamEvent, TranscriptPrefixSplitter,
+    MULTIMODAL_QUESTION_USER_PROMPT,
+};
+use crate::audio::encoder::EncodedAudio;
 use crate::error::{AppError, AppResult};
+use tokio_util::sync::CancellationToken;
 
 /// Returns true when the configured Qwen model uses Alibaba Cloud DashScope's
 /// WebSocket Realtime protocol (e.g. `qwen-audio-3.1-realtime-plus`,
@@ -164,6 +172,134 @@ fn extract_ws_error_message(ev: &Value) -> String {
     truncate_err(&ev.to_string())
 }
 
+/// Fast lightweight DashScope ASR (`qwen3-asr-flash`) over OpenAI-compatible `/chat/completions`,
+/// reusing the user's Qwen API key for Quick Q&A pre-check interception and overlay question display.
+pub async fn transcribe_qwen_asr(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    audio: &EncodedAudio,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    transcribe_qwen_asr_with_context(client, base_url, api_key, audio, None, cancel).await
+}
+
+/// Same as `transcribe_qwen_asr` with optional DashScope ASR contextual-biasing hints.
+/// Automatically retries without `system` context if DashScope rejects the context payload,
+/// guaranteeing pre-check ASR never breaks due to vocabulary formatting.
+pub async fn transcribe_qwen_asr_with_context(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    audio: &EncodedAudio,
+    context_hints: Option<&str>,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    let clean_ctx = context_hints.map(str::trim).filter(|s| !s.is_empty());
+    match transcribe_qwen_asr_once(client, base_url, api_key, audio, clean_ctx, cancel).await {
+        Ok(t) => Ok(t),
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(err) if clean_ctx.is_some() => {
+            warn!("Qwen ASR with context hints failed ({err}); retrying plain qwen3-asr-flash without context");
+            transcribe_qwen_asr_once(client, base_url, api_key, audio, None, cancel).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn transcribe_qwen_asr_once(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    audio: &EncodedAudio,
+    context_hints: Option<&str>,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    if api_key.trim().is_empty() {
+        return Err(AppError::Ai("未配置 Qwen API Key，无法执行 Qwen ASR 预检".into()));
+    }
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let audio_b64 = BASE64.encode(&audio.bytes);
+    let data_uri = format!("data:{};base64,{audio_b64}", audio.format.mime_type());
+
+    let mut messages = Vec::with_capacity(2);
+    if let Some(ctx) = context_hints {
+        messages.push(json!({
+            "role": "system",
+            "content": [
+                { "text": ctx }
+            ]
+        }));
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": [
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": data_uri
+                }
+            }
+        ]
+    }));
+
+    let body = json!({
+        "model": "qwen3-asr-flash",
+        "messages": messages,
+        "stream": false,
+        "asr_options": {
+            "enable_itn": true
+        }
+    });
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.post(&url).bearer_auth(api_key).json(&body).send()
+        ) => {
+            match res {
+                Ok(r) => r?,
+                Err(_) => return Err(AppError::Ai("Qwen ASR 预检超时 (12s)".into())),
+            }
+        }
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Ai(format!(
+            "Qwen ASR error ({status}): {}",
+            truncate_err(&text)
+        )));
+    }
+
+    let body_text = resp.text().await?;
+    let val: Value = serde_json::from_str(&body_text)
+        .map_err(|e| AppError::Ai(format!("Invalid Qwen ASR JSON: {e}")))?;
+
+    if let Some(s) = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        return Ok(s.trim().to_string());
+    }
+    if let Some(parts) = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_array())
+    {
+        let mut combined = String::new();
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                combined.push_str(t);
+            }
+        }
+        return Ok(combined.trim().to_string());
+    }
+
+    Ok(String::new())
+}
+
 /// First-class Alibaba Cloud DashScope Qwen Multimodal & Realtime Audio Provider.
 /// - For standard Omni models (`qwen3.8-omni-flash`, `qwen3.5-omni-plus`, etc.):
 ///   sends WAV via DashScope OpenAI-compatible HTTP `/chat/completions` (`input_audio`).
@@ -211,25 +347,41 @@ impl QwenOmniProvider {
             }));
         }
 
-        // DashScope compatible-mode expects `data:;base64,<b64>` for input_audio.data
-        let audio_b64 = BASE64.encode(&req.audio.bytes);
-        let data_uri = format!("data:;base64,{audio_b64}");
-        messages.push(json!({
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_audio",
-                    "input_audio": {
-                        "data": data_uri,
-                        "format": req.audio.format.file_extension()
+        let pre_text = req
+            .pre_transcribed
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_pre_transcript = pre_text.is_some();
+
+        if let Some(transcript_text) = pre_text {
+            // Fast path: audio was already accurately transcribed by `qwen3-asr-flash` (or ASR precheck),
+            // so send clean text directly without re-uploading base64 audio.
+            messages.push(json!({
+                "role": "user",
+                "content": transcript_text
+            }));
+        } else {
+            // Direct multimodal audio path: DashScope compatible-mode expects `data:;base64,<b64>`
+            let audio_b64 = BASE64.encode(&req.audio.bytes);
+            let data_uri = format!("data:;base64,{audio_b64}");
+            messages.push(json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_uri,
+                            "format": req.audio.format.file_extension()
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": MULTIMODAL_QUESTION_USER_PROMPT
                     }
-                },
-                {
-                    "type": "text",
-                    "text": "请严格按照系统提示词与已激活技能的要求处理这段语音。"
-                }
-            ]
-        }));
+                ]
+            }));
+        }
 
         let body = json!({
             "model": api_model,
@@ -258,7 +410,13 @@ impl QwenOmniProvider {
             )));
         }
 
-        stream_openai_sse(resp, req.cancel, req.event_tx).await
+        if !has_pre_transcript {
+            stream_openai_sse_with_transcript_split(resp, req.cancel, req.event_tx).await
+        } else if req.quick_qa_inline_enabled {
+            stream_openai_sse_hit_only(resp, req.cancel, req.event_tx).await
+        } else {
+            stream_openai_sse(resp, req.cancel, req.event_tx).await
+        }
     }
 
     async fn stream_realtime_ws(&self, api_model: &str, req: AutoReplyRequest) -> AppResult<()> {
@@ -351,7 +509,9 @@ impl QwenOmniProvider {
             }
         }
 
-        // 2. Configure Realtime session (try text-only first; auto-fallback to text+audio if model requires audio modality)
+        // 2. Configure Realtime session:
+        //    - Prefer enabling native input audio transcription so the overlay displays the real question
+        //    - Try text-only first; auto-fallback to text+audio (or without input_audio_transcription) if rejected
         let instructions = compose_realtime_instructions(&req.system_prompt, &req.history);
         let mut session_attempts = vec![
             json!({
@@ -361,6 +521,7 @@ impl QwenOmniProvider {
                     "modalities": ["text"],
                     "instructions": instructions,
                     "input_audio_format": "pcm",
+                    "input_audio_transcription": {},
                     "turn_detection": Value::Null
                 }
             }),
@@ -373,11 +534,24 @@ impl QwenOmniProvider {
                     "instructions": instructions,
                     "input_audio_format": "pcm",
                     "output_audio_format": "pcm",
+                    "input_audio_transcription": {},
                     "turn_detection": Value::Null
                 }
             }),
             json!({
                 "event_id": "evt_session_update_3",
+                "type": "session.update",
+                "session": {
+                    "modalities": ["text", "audio"],
+                    "voice": "longanqian_v3.1",
+                    "instructions": instructions,
+                    "input_audio_format": "pcm",
+                    "output_audio_format": "pcm",
+                    "turn_detection": Value::Null
+                }
+            }),
+            json!({
+                "event_id": "evt_session_update_4",
                 "type": "session.update",
                 "session": {
                     "modalities": ["text", "audio"],
@@ -511,9 +685,13 @@ impl QwenOmniProvider {
             .map_err(|e| AppError::Ai(format!("发送 response.create 失败: {e}")))?;
 
         // 5. Consume streaming Realtime server events
+        // Always route text through `TranscriptPrefixSplitter::new()` so both `[提问] ...\n`
+        // and Plan B `[命中:<rule_id>]` (whether on line 1 or line 2) are parsed cleanly.
         let mut full_text = String::new();
+        let mut realtime_transcript_buf = String::new();
         let mut saw_text_delta = false;
         let mut saw_transcript_delta = false;
+        let mut hit_splitter = Some(TranscriptPrefixSplitter::new());
 
         loop {
             let next_frame = tokio::select! {
@@ -545,6 +723,23 @@ impl QwenOmniProvider {
                     };
                     let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match ev_type {
+                        "conversation.item.input_audio_transcription.delta" => {
+                            let text_part = ev.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            let stash_part = ev.get("stash").and_then(|v| v.as_str()).unwrap_or("");
+                            let delta_part = ev.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                            let combined = if !text_part.is_empty() || !stash_part.is_empty() {
+                                format!("{text_part}{stash_part}")
+                            } else {
+                                realtime_transcript_buf.push_str(delta_part);
+                                realtime_transcript_buf.clone()
+                            };
+                            let clean = combined.trim();
+                            if !clean.is_empty() {
+                                let _ = req
+                                    .event_tx
+                                    .send(ReplyStreamEvent::TranscriptReady(clean.to_string()));
+                            }
+                        }
                         "conversation.item.input_audio_transcription.completed" => {
                             if let Some(tr) = ev.get("transcript").and_then(|v| v.as_str()) {
                                 let clean = tr.trim();
@@ -559,18 +754,16 @@ impl QwenOmniProvider {
                             if let Some(delta) = ev.get("delta").and_then(|v| v.as_str()) {
                                 if !delta.is_empty() {
                                     saw_text_delta = true;
-                                    full_text.push_str(delta);
-                                    let _ = req
-                                        .event_tx
-                                        .send(ReplyStreamEvent::TokenDelta(delta.to_string()));
-                                }
-                            }
-                        }
-                        "response.audio_transcript.delta" => {
-                            if !saw_text_delta {
-                                if let Some(delta) = ev.get("delta").and_then(|v| v.as_str()) {
-                                    if !delta.is_empty() {
-                                        saw_transcript_delta = true;
+                                    if let Some(sp) = hit_splitter.as_mut() {
+                                        sp.push_delta(delta, &req.event_tx);
+                                        if sp.hit_emitted() {
+                                            let _ = ws_stream.close(None).await;
+                                            let _ = req
+                                                .event_tx
+                                                .send(ReplyStreamEvent::Done { full_text: String::new() });
+                                            return Ok(());
+                                        }
+                                    } else {
                                         full_text.push_str(delta);
                                         let _ = req
                                             .event_tx
@@ -579,14 +772,50 @@ impl QwenOmniProvider {
                                 }
                             }
                         }
+                        "response.audio_transcript.delta" => {
+                            if !saw_text_delta {
+                                if let Some(delta) = ev.get("delta").and_then(|v| v.as_str()) {
+                                    if !delta.is_empty() {
+                                        saw_transcript_delta = true;
+                                        if let Some(sp) = hit_splitter.as_mut() {
+                                            sp.push_delta(delta, &req.event_tx);
+                                            if sp.hit_emitted() {
+                                                let _ = ws_stream.close(None).await;
+                                                let _ = req
+                                                    .event_tx
+                                                    .send(ReplyStreamEvent::Done { full_text: String::new() });
+                                                return Ok(());
+                                            }
+                                        } else {
+                                            full_text.push_str(delta);
+                                            let _ = req
+                                                .event_tx
+                                                .send(ReplyStreamEvent::TokenDelta(delta.to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "response.text.done" => {
                             if !saw_text_delta && !saw_transcript_delta {
                                 if let Some(text) = ev.get("text").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
-                                        full_text.push_str(text);
-                                        let _ = req
-                                            .event_tx
-                                            .send(ReplyStreamEvent::TokenDelta(text.to_string()));
+                                        saw_text_delta = true;
+                                        if let Some(sp) = hit_splitter.as_mut() {
+                                            sp.push_delta(text, &req.event_tx);
+                                            if sp.hit_emitted() {
+                                                let _ = ws_stream.close(None).await;
+                                                let _ = req.event_tx.send(ReplyStreamEvent::Done {
+                                                    full_text: String::new(),
+                                                });
+                                                return Ok(());
+                                            }
+                                        } else {
+                                            full_text.push_str(text);
+                                            let _ = req
+                                                .event_tx
+                                                .send(ReplyStreamEvent::TokenDelta(text.to_string()));
+                                        }
                                     }
                                 }
                             }
@@ -595,10 +824,22 @@ impl QwenOmniProvider {
                             if !saw_text_delta && !saw_transcript_delta {
                                 if let Some(text) = ev.get("transcript").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
-                                        full_text.push_str(text);
-                                        let _ = req
-                                            .event_tx
-                                            .send(ReplyStreamEvent::TokenDelta(text.to_string()));
+                                        saw_transcript_delta = true;
+                                        if let Some(sp) = hit_splitter.as_mut() {
+                                            sp.push_delta(text, &req.event_tx);
+                                            if sp.hit_emitted() {
+                                                let _ = ws_stream.close(None).await;
+                                                let _ = req.event_tx.send(ReplyStreamEvent::Done {
+                                                    full_text: String::new(),
+                                                });
+                                                return Ok(());
+                                            }
+                                        } else {
+                                            full_text.push_str(text);
+                                            let _ = req
+                                                .event_tx
+                                                .send(ReplyStreamEvent::TokenDelta(text.to_string()));
+                                        }
                                     }
                                 }
                             }
@@ -640,10 +881,22 @@ impl QwenOmniProvider {
                                 }
                             }
 
-                            if full_text.is_empty() {
+                            // Flush splitter FIRST so `full_text` reflects streamed content and
+                            // `response.output` fallback never duplicates already-streamed deltas.
+                            let mut hit_was_emitted = false;
+                            if let Some(sp) = hit_splitter.take() {
+                                hit_was_emitted = sp.hit_emitted();
+                                let flushed = sp.finish(&req.event_tx);
+                                if !flushed.is_empty() {
+                                    full_text = flushed;
+                                }
+                            }
+
+                            if !hit_was_emitted && !saw_text_delta && !saw_transcript_delta && full_text.is_empty() {
                                 if let Some(outputs) =
                                     ev.pointer("/response/output").and_then(|v| v.as_array())
                                 {
+                                    let mut fallback_sp = TranscriptPrefixSplitter::new();
                                     for item in outputs {
                                         if let Some(parts) =
                                             item.get("content").and_then(|v| v.as_array())
@@ -655,17 +908,13 @@ impl QwenOmniProvider {
                                                     .and_then(|v| v.as_str());
                                                 if let Some(t) = txt_opt {
                                                     if !t.is_empty() {
-                                                        full_text.push_str(t);
-                                                        let _ = req.event_tx.send(
-                                                            ReplyStreamEvent::TokenDelta(
-                                                                t.to_string(),
-                                                            ),
-                                                        );
+                                                        fallback_sp.push_delta(t, &req.event_tx);
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                    full_text = fallback_sp.finish(&req.event_tx);
                                 }
                             }
 
@@ -693,6 +942,19 @@ impl QwenOmniProvider {
                     )));
                 }
                 _ => {}
+            }
+        }
+
+        if let Some(sp) = hit_splitter.take() {
+            if sp.hit_emitted() {
+                let _ = req.event_tx.send(ReplyStreamEvent::Done {
+                    full_text: String::new(),
+                });
+                return Ok(());
+            }
+            let flushed = sp.finish(&req.event_tx);
+            if !flushed.is_empty() {
+                full_text = flushed;
             }
         }
 
@@ -851,6 +1113,8 @@ mod tests {
             },
             system_prompt: "test".into(),
             history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
             cancel: CancellationToken::new(),
             event_tx: tx,
         };
@@ -864,6 +1128,69 @@ mod tests {
             }
         }
         assert_eq!(text, "你好，千问已收到语音。");
+    }
+
+    #[tokio::test]
+    async fn test_qwen_omni_extracts_question_prefix_to_transcript_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await.unwrap();
+
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"[提问] 什么是 JVM\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" 内存模型？\\nJVM 内存\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"分为堆、栈和方法区。\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = QwenOmniProvider::new(
+            Client::new(),
+            format!("http://{addr}"),
+            "qwen3.8-omni-flash".into(),
+            false,
+            "sk-ws-test".into(),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = AutoReplyRequest {
+            audio: EncodedAudio {
+                bytes: vec![1, 2, 3, 4],
+                format: EncodedAudioFormat::Wav,
+                sample_rate: 16_000,
+                duration_ms: 400,
+            },
+            system_prompt: "test".into(),
+            history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
+            cancel: CancellationToken::new(),
+            event_tx: tx,
+        };
+
+        provider.stream_reply(req).await.unwrap();
+
+        let mut transcript = String::new();
+        let mut reply = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ReplyStreamEvent::TranscriptReady(t) => transcript = t,
+                ReplyStreamEvent::TokenDelta(d) => reply.push_str(&d),
+                _ => {}
+            }
+        }
+        assert_eq!(transcript, "什么是 JVM 内存模型？");
+        assert_eq!(reply, "JVM 内存分为堆、栈和方法区。");
     }
 
     #[tokio::test]
@@ -1023,6 +1350,8 @@ mod tests {
             },
             system_prompt: "你是 Java 面试官".into(),
             history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
             cancel: CancellationToken::new(),
             event_tx: tx,
         };
@@ -1046,5 +1375,121 @@ mod tests {
         assert_eq!(transcript, "什么是 HashMap 的扩容机制？");
         assert_eq!(reply, "HashMap 负载因子默认 0.75，超过阈值后容量翻倍扩容。");
         assert_eq!(usage, Some((Some(42), Some(18))));
+    }
+
+    #[tokio::test]
+    async fn test_qwen_realtime_intercepts_question_and_plan_b_hit_without_duplication() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(sock, |_req: &Request, resp: Response| Ok(resp))
+                .await
+                .unwrap();
+
+            ws.send(WsMessage::Text(
+                json!({ "type": "session.created" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+
+            let _ = ws.next().await; // session.update
+            ws.send(WsMessage::Text(
+                json!({ "type": "session.updated" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+
+            while let Some(Ok(frame)) = ws.next().await {
+                if let WsMessage::Text(t) = frame {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] == "response.create" {
+                        break;
+                    }
+                }
+            }
+
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.text.delta",
+                    "delta": "[提问] Could you please introduce yourself?\n"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.text.delta",
+                    "delta": "[命中:tpl-self-intro]"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "completed",
+                        "output": [{
+                            "content": [{ "text": "[提问] Could you please introduce yourself?\n[命中:tpl-self-intro]" }]
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let wav = encode_wav_i16_mono(&vec![0.1f32; 1600], 16_000).unwrap();
+        let provider = QwenOmniProvider::new(
+            Client::new(),
+            format!("http://{addr}"),
+            "qwen-audio-3.1-realtime-flash".into(),
+            false,
+            "sk-realtime-test".into(),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = AutoReplyRequest {
+            audio: EncodedAudio {
+                bytes: wav,
+                format: EncodedAudioFormat::Wav,
+                sample_rate: 16_000,
+                duration_ms: 100,
+            },
+            system_prompt: "test".into(),
+            history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: true,
+            cancel: CancellationToken::new(),
+            event_tx: tx,
+        };
+
+        provider.stream_reply(req).await.unwrap();
+
+        let mut transcript = None;
+        let mut hit_id = None;
+        let mut leaked_reply = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ReplyStreamEvent::TranscriptReady(t) => transcript = Some(t),
+                ReplyStreamEvent::QuickQaHit(id) => hit_id = Some(id),
+                ReplyStreamEvent::TokenDelta(d) => leaked_reply.push_str(&d),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            transcript.as_deref(),
+            Some("Could you please introduce yourself?")
+        );
+        assert_eq!(hit_id.as_deref(), Some("tpl-self-intro"));
+        assert!(leaked_reply.is_empty(), "No hit marker should leak to UI: {leaked_reply}");
     }
 }

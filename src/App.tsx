@@ -20,6 +20,7 @@ import {
   Volume2,
   VolumeX,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { api, events, isTauriRuntime } from "./api/tauri";
 import { ChatStreamView } from "./components/ChatStreamView";
@@ -40,6 +41,7 @@ import {
   type MessageRecord,
   type OverlayState,
   type PlaybackStateSnapshot,
+  type QuickQaConfig,
   type RecordingRecord,
   type RecoveredRecording,
   type ResumeProfile,
@@ -81,6 +83,13 @@ const EMPTY_RESUME: ResumeProfile = {
   enhanced_markdown: "",
   last_model_used: null,
   updated_at: 0,
+};
+
+const EMPTY_QUICK_QA: QuickQaConfig = {
+  auto_match_enabled: true,
+  match_mode: "semantic_router",
+  asr_precheck_mode: "auto",
+  rules: [],
 };
 
 const EMPTY_STATUS: EngineStatusSnapshot = {
@@ -153,6 +162,7 @@ const BROWSER_PREVIEW_CONFIG: AppConfig = {
   overlay_enabled: true,
   overlay_hide_on_capture: false,
   overlay_click_through: false,
+  overlay_show_question: true,
   overlay_opacity: 0.62,
   overlay_scale: 1.0,
   hotkey_toggle_click_through: "Ctrl+Shift+P",
@@ -184,6 +194,7 @@ export const App: React.FC = () => {
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [skillsDir, setSkillsDir] = useState<string>("");
   const [resumeProfile, setResumeProfile] = useState<ResumeProfile>(EMPTY_RESUME);
+  const [quickQaConfig, setQuickQaConfig] = useState<QuickQaConfig>(EMPTY_QUICK_QA);
   const [importingAudio, setImportingAudio] = useState(false);
   const [deletingRecordingId, setDeletingRecordingId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -249,19 +260,21 @@ export const App: React.FC = () => {
     let mounted = true;
     (async () => {
       try {
-        const [devs, cfg, sess, secs, recov, st, ov, sks, skDir, pb, resProf] = await Promise.all([
-          api.listDevices(),
-          api.getConfig(),
-          api.listSessions(),
-          api.getSecretStatuses(),
-          api.getRecoveredRecordings(),
-          api.getEngineStatus(),
-          api.getOverlayState(),
-          api.listSkills(),
-          api.getSkillsDir(),
-          api.getPlaybackState(),
-          api.getResumeProfile(),
-        ]);
+        const [devs, cfg, sess, secs, recov, st, ov, sks, skDir, pb, resProf, qaCfg] =
+          await Promise.all([
+            api.listDevices(),
+            api.getConfig(),
+            api.listSessions(),
+            api.getSecretStatuses(),
+            api.getRecoveredRecordings(),
+            api.getEngineStatus(),
+            api.getOverlayState(),
+            api.listSkills(),
+            api.getSkillsDir(),
+            api.getPlaybackState(),
+            api.getResumeProfile(),
+            api.getQuickQaConfig(),
+          ]);
         if (!mounted) return;
         setDevices(devs);
         setConfig(cfg);
@@ -274,6 +287,7 @@ export const App: React.FC = () => {
         setSkillsDir(skDir);
         setPlayback(pb);
         setResumeProfile(resProf);
+        setQuickQaConfig(qaCfg);
         if (sess.length > 0) {
           setActiveSessionId(sess[0].id);
           await loadSessionData(sess[0].id);
@@ -358,11 +372,18 @@ export const App: React.FC = () => {
                   overlay_enabled: ov.enabled,
                   overlay_hide_on_capture: ov.hide_on_capture,
                   overlay_click_through: ov.click_through,
+                  overlay_show_question: ov.show_question ?? prev.overlay_show_question,
                   overlay_opacity: ov.opacity,
                   overlay_scale: ov.scale,
                 }
               : prev
           );
+        })
+      );
+
+      unlisteners.push(
+        await events.onQuickQaUpdated((qaCfg) => {
+          setQuickQaConfig(qaCfg);
         })
       );
 
@@ -407,6 +428,7 @@ export const App: React.FC = () => {
                     ? {
                         ...m,
                         content: ev.full_text,
+                        model_name: ev.model_name ?? m.model_name,
                         status: "done",
                         ttft_ms: ev.ttft_ms,
                         total_ms: ev.total_ms,
@@ -729,14 +751,22 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRetryRecording = async (recordingId: string) => {
+  const handleRetryRecording = async (recordingId: string, skipQuickQa = false) => {
     if (!isTauriRuntime()) return;
     try {
-      await api.retryAiReply(recordingId);
+      await api.retryAiReply(recordingId, skipQuickQa);
     } catch (e) {
       showNotice("error", `重试大模型调用失败: ${String(e)}`);
     }
   };
+
+  const quickButtonsMain = useMemo(
+    () =>
+      [...quickQaConfig.rules]
+        .filter((r) => r.show_quick_button && r.title.trim() && r.answer.trim())
+        .sort((a, b) => b.priority - a.priority),
+    [quickQaConfig.rules]
+  );
 
   return (
     <div className="app-shell">
@@ -1020,6 +1050,27 @@ export const App: React.FC = () => {
               {resumeProfile.enabled_in_prompt && resumeProfile.profile_markdown.trim()
                 ? "简历 ✓"
                 : "简历"}
+            </button>
+
+            <button
+              className="btn-ghost"
+              onClick={() => {
+                setSettingsTab("quick_qa");
+                setSettingsOpen(true);
+              }}
+              title="管理固定问答规则（自动语音命中跳过大模型 + 快捷按钮/热键 0ms 秒出）"
+              style={
+                quickQaConfig.rules.some((r) => r.enabled || r.show_quick_button)
+                  ? { borderColor: "rgba(251, 191, 36, 0.6)", color: "#fde68a" }
+                  : undefined
+              }
+            >
+              <Zap size={13} />
+              {quickQaConfig.rules.some((r) => r.enabled || r.show_quick_button)
+                ? `固定问答 (${
+                    quickQaConfig.rules.filter((r) => r.enabled || r.show_quick_button).length
+                  })`
+                : "固定问答"}
             </button>
 
             <button
@@ -1396,6 +1447,63 @@ export const App: React.FC = () => {
           </div>
         </section>
 
+        {/* Quick Q&A 0ms Shortcut Strip in Main Window */}
+        {quickButtonsMain.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 16px",
+              borderBottom: "1px solid var(--border)",
+              background: "rgba(245, 158, 11, 0.05)",
+              overflowX: "auto",
+              flexShrink: 0,
+            }}
+          >
+            <span
+              style={{
+                fontSize: 11.5,
+                fontWeight: 600,
+                color: "#fbbf24",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                whiteSpace: "nowrap",
+              }}
+            >
+              <Zap size={12} /> 固定问答秒出：
+            </span>
+            {quickButtonsMain.map((rule) => (
+              <button
+                key={rule.id}
+                className="icon-chip"
+                onClick={async () => {
+                  if (!isTauriRuntime()) return;
+                  try {
+                    await api.triggerQuickQa(rule.id);
+                  } catch (e) {
+                    showNotice("error", `触发固定问答失败: ${String(e)}`);
+                  }
+                }}
+                style={{
+                  borderColor: "rgba(251, 191, 36, 0.4)",
+                  color: "#fde68a",
+                  whiteSpace: "nowrap",
+                }}
+                title={
+                  rule.hotkey
+                    ? `一键秒出「${rule.title}」（全局热键：${rule.hotkey}）`
+                    : `一键秒出「${rule.title}」`
+                }
+              >
+                {rule.title}
+                {rule.hotkey ? ` (${rule.hotkey})` : ""}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* M3 + M4 Streaming Auto-Reply Chat Thread */}
         <ChatStreamView
           messages={messages}
@@ -1416,6 +1524,7 @@ export const App: React.FC = () => {
           skills={skills}
           skillsDir={skillsDir}
           resumeProfile={resumeProfile}
+          quickQaConfig={quickQaConfig}
           localHealth={localHealth}
           onSaveConfig={async (next) => {
             if (!isTauriRuntime()) {
@@ -1521,6 +1630,32 @@ export const App: React.FC = () => {
               showNotice("info", `完善版简历已导出: ${path}`);
             }
             return path;
+          }}
+          onSaveQuickQa={async (nextCfg) => {
+            if (!isTauriRuntime()) {
+              const normalized: QuickQaConfig = {
+                ...nextCfg,
+                rules: nextCfg.rules.map((r, idx) => ({
+                  ...r,
+                  id: r.id.trim() || `local-${Date.now()}-${idx}`,
+                })),
+              };
+              setQuickQaConfig(normalized);
+              return normalized;
+            }
+            const saved = await api.saveQuickQaConfig(nextCfg);
+            setQuickQaConfig(saved);
+            showNotice("info", "固定问答规则与全局热键已保存并实时生效");
+            return saved;
+          }}
+          onTestQuickQaMatch={async (question) => {
+            if (!isTauriRuntime()) return null;
+            return await api.testQuickQaMatch(question);
+          }}
+          onTriggerQuickQa={async (ruleId) => {
+            if (!isTauriRuntime()) return;
+            await api.triggerQuickQa(ruleId);
+            showNotice("info", "已将固定问答推送到主界面与顶部浮窗");
           }}
           onRefreshLocalHealth={async () => {
             if (isTauriRuntime()) {

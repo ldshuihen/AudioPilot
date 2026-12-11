@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, PhysicalSize, Position, Size, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::ai::quick_qa::{QuickQaConfig, QuickQaMatchResult};
 use crate::ai::resume::{
     analyze_resume_to_profile, enhance_resume_with_llm, extract_resume_text_from_path,
     ResumeProfile,
@@ -639,6 +640,12 @@ pub fn save_config(
     if new_config.last_import_dir.is_none() {
         new_config.last_import_dir = prev_cfg.last_import_dir.clone();
     }
+    if new_config.overlay_width.is_none() {
+        new_config.overlay_width = prev_cfg.overlay_width;
+    }
+    if new_config.overlay_height.is_none() {
+        new_config.overlay_height = prev_cfg.overlay_height;
+    }
     new_config.save(&state.config_path)?;
     if let Ok(mut guard) = state.config.write() {
         *guard = new_config.clone();
@@ -660,13 +667,14 @@ pub fn save_config(
     let hide_on_capture = new_config.overlay_hide_on_capture;
     let click_through = new_config.overlay_click_through;
     let overlay_enabled = new_config.overlay_enabled;
+    let (base_w, base_h) = resolved_overlay_base_size(&new_config);
     let app_for_ov = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(ov_win) = app_for_ov.get_webview_window("overlay") {
             let _ = ov_win.set_content_protected(hide_on_capture);
             let _ = ov_win.set_ignore_cursor_events(click_through);
             if scale_changed {
-                resize_overlay_anchored_top_right_on_main(&ov_win, clamped_scale);
+                resize_overlay_anchored_top_right_on_main(&ov_win, base_w, base_h, clamped_scale);
             }
             if !overlay_enabled {
                 let _ = ov_win.hide();
@@ -677,6 +685,7 @@ pub fn save_config(
         ov.enabled = new_config.overlay_enabled;
         ov.hide_on_capture = new_config.overlay_hide_on_capture;
         ov.click_through = new_config.overlay_click_through;
+        ov.show_question = new_config.overlay_show_question;
         ov.opacity = clamped_opacity;
         ov.scale = clamped_scale;
         ov.hotkey_toggle_click_through = new_config.hotkey_toggle_click_through.clone();
@@ -726,12 +735,16 @@ pub fn apply_offline_preset(state: State<'_, AppState>) -> AppResult<AppConfig> 
 pub async fn retry_ai_reply(
     state: State<'_, AppState>,
     recording_id: String,
+    skip_quick_qa: Option<bool>,
 ) -> AppResult<()> {
     let cfg = state.current_config();
     let pipeline = state.ai_pipeline.clone();
     let ui_tx = state.ai_event_tx.clone();
+    let skip = skip_quick_qa.unwrap_or(false);
     tauri::async_runtime::spawn(async move {
-        let _ = pipeline.retry_recording(&recording_id, cfg, ui_tx).await;
+        let _ = pipeline
+            .retry_recording_with_options(&recording_id, cfg, ui_tx, skip)
+            .await;
     });
     Ok(())
 }
@@ -824,18 +837,48 @@ pub async fn check_local_services(state: State<'_, AppState>) -> AppResult<Local
 
 pub const OVERLAY_DEFAULT_WIDTH: f64 = 720.0;
 pub const OVERLAY_DEFAULT_HEIGHT: f64 = 380.0;
+pub const OVERLAY_MIN_WIDTH: f64 = 360.0;
+pub const OVERLAY_MIN_HEIGHT: f64 = 160.0;
 pub const OVERLAY_TOP_MARGIN: f64 = 22.0;
 
-pub fn compute_overlay_top_center(app: &AppHandle, scale: f32) -> (f64, f64) {
-    let w = OVERLAY_DEFAULT_WIDTH * scale.clamp(0.6, 1.8) as f64;
+pub fn resolved_overlay_base_size(cfg: &AppConfig) -> (f64, f64) {
+    let w = cfg
+        .overlay_width
+        .unwrap_or(OVERLAY_DEFAULT_WIDTH)
+        .clamp(OVERLAY_MIN_WIDTH, 2400.0);
+    let h = cfg
+        .overlay_height
+        .unwrap_or(OVERLAY_DEFAULT_HEIGHT)
+        .clamp(OVERLAY_MIN_HEIGHT, 1600.0);
+    (w, h)
+}
+
+pub fn compute_overlay_top_center_with_width(app: &AppHandle, width_logical: f64) -> (f64, f64) {
     if let Ok(Some(monitor)) = app.primary_monitor() {
         let monitor_scale = monitor.scale_factor();
         let logical_w = monitor.size().width as f64 / monitor_scale;
-        let x = ((logical_w - w) / 2.0).max(20.0);
+        let x = ((logical_w - width_logical) / 2.0).max(20.0);
         (x, OVERLAY_TOP_MARGIN)
     } else {
         (320.0, OVERLAY_TOP_MARGIN)
     }
+}
+
+pub fn compute_overlay_top_center(app: &AppHandle, scale: f32) -> (f64, f64) {
+    let w = OVERLAY_DEFAULT_WIDTH * scale.clamp(0.6, 1.8) as f64;
+    compute_overlay_top_center_with_width(app, w)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub work_x: f64,
+    pub work_y: f64,
+    pub work_width: f64,
+    pub work_height: f64,
 }
 
 #[tauri::command]
@@ -958,10 +1001,11 @@ pub async fn set_overlay_scale(
     // - Never blocks WebView2 IPC (zero reentrancy deadlock!)
     // - Always invokes tao/wry WebView2 controller.SetBounds so DOM 100% matches window size 1:1
     //   with zero edge clipping and zero missing header buttons.
+    let (base_w, base_h) = resolved_overlay_base_size(&cfg);
     let app_for_ov = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(ov_win) = app_for_ov.get_webview_window("overlay") {
-            resize_overlay_anchored_top_right_on_main(&ov_win, clamped);
+            resize_overlay_anchored_top_right_on_main(&ov_win, base_w, base_h, clamped);
         }
     });
 
@@ -988,7 +1032,9 @@ pub async fn set_overlay_maximized(
     state: State<'_, AppState>,
     maximized: bool,
 ) -> AppResult<OverlayState> {
-    let scale = state.current_config().overlay_scale.clamp(0.6, 1.8);
+    let cur_cfg = state.current_config();
+    let scale = cur_cfg.overlay_scale.clamp(0.6, 1.8);
+    let (base_w, base_h) = resolved_overlay_base_size(&cur_cfg);
     let prev_rect_arc = std::sync::Arc::clone(&state.overlay_prev_rect);
     let app_for_ov = app.clone();
 
@@ -1020,9 +1066,9 @@ pub async fn set_overlay_maximized(
                 let _ = ov_win.set_position(Position::Physical(tauri::PhysicalPosition::new(x, y)));
             } else {
                 let sf = ov_win.scale_factor().unwrap_or(1.0);
-                let w = (OVERLAY_DEFAULT_WIDTH * scale as f64 * sf).round().max(120.0) as u32;
-                let h = (OVERLAY_DEFAULT_HEIGHT * scale as f64 * sf).round().max(80.0) as u32;
-                let (lx, ly) = compute_overlay_top_center(&app_for_ov, scale);
+                let w = (base_w * scale as f64 * sf).round().max(120.0) as u32;
+                let h = (base_h * scale as f64 * sf).round().max(80.0) as u32;
+                let (lx, ly) = compute_overlay_top_center_with_width(&app_for_ov, base_w * scale as f64);
                 let _ = ov_win.set_size(Size::Physical(PhysicalSize::new(w, h)));
                 let _ = ov_win.set_position(Position::Logical(tauri::LogicalPosition::new(lx, ly)));
             }
@@ -1054,14 +1100,19 @@ pub fn compute_top_right_anchored_position(
 
 /// Must be called on the main UI thread (via `app.run_on_main_thread`).
 /// Uses Tauri's native window APIs so WebView2's inner viewport bounds stay 100% synced.
-fn resize_overlay_anchored_top_right_on_main(ov_win: &WebviewWindow, clamped_scale: f32) {
+fn resize_overlay_anchored_top_right_on_main(
+    ov_win: &WebviewWindow,
+    base_w: f64,
+    base_h: f64,
+    clamped_scale: f32,
+) {
     let sf = ov_win.scale_factor().unwrap_or(1.0);
-    let new_w_phys = (OVERLAY_DEFAULT_WIDTH * clamped_scale as f64 * sf)
+    let new_w_phys = (base_w * clamped_scale as f64 * sf)
         .round()
-        .max(120.0) as u32;
-    let new_h_phys = (OVERLAY_DEFAULT_HEIGHT * clamped_scale as f64 * sf)
+        .max(OVERLAY_MIN_WIDTH * sf) as u32;
+    let new_h_phys = (base_h * clamped_scale as f64 * sf)
         .round()
-        .max(80.0) as u32;
+        .max(OVERLAY_MIN_HEIGHT * sf) as u32;
     let new_size = Size::Physical(PhysicalSize::new(new_w_phys, new_h_phys));
 
     if let (Ok(old_pos), Ok(old_size)) = (ov_win.outer_position(), ov_win.outer_size()) {
@@ -1096,6 +1147,33 @@ fn resize_overlay_anchored_top_right_on_main(ov_win: &WebviewWindow, clamped_sca
 }
 
 #[tauri::command]
+pub async fn set_overlay_show_question(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<OverlayState> {
+    let mut cfg = state.current_config();
+    cfg.overlay_show_question = enabled;
+    if let Ok(mut guard) = state.config.write() {
+        *guard = cfg.clone();
+    }
+
+    let snap = {
+        let mut ov = state.overlay_state.write().unwrap();
+        ov.show_question = enabled;
+        ov.clone()
+    };
+    let _ = app.emit("overlay:state", &snap);
+
+    let config_path = state.config_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = cfg.save(&config_path);
+    });
+
+    Ok(snap)
+}
+
+#[tauri::command]
 pub async fn set_overlay_opacity(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1123,13 +1201,148 @@ pub async fn set_overlay_opacity(
     Ok(snap)
 }
 
+/// Returns current floating overlay window bounds and current monitor work area in logical DIPs
+/// (matching Chromium `MouseEvent.screenX` / `screenY` 1:1 on all DPI scaling factors).
+#[tauri::command]
+pub async fn get_overlay_bounds(app: AppHandle) -> AppResult<OverlayBounds> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_for_ov = app.clone();
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            let ov_win = app_for_ov
+                .get_webview_window("overlay")
+                .ok_or_else(|| AppError::Config("未找到浮窗窗口".into()))?;
+            let sf = ov_win.scale_factor().unwrap_or(1.0).max(0.5);
+            let pos = ov_win
+                .outer_position()
+                .map_err(|e| AppError::Config(format!("获取浮窗位置失败: {e}")))?;
+            let size = ov_win
+                .outer_size()
+                .map_err(|e| AppError::Config(format!("获取浮窗尺寸失败: {e}")))?;
+            let (work_x, work_y, work_width, work_height) = if let Ok(Some(mon)) = ov_win
+                .current_monitor()
+                .or_else(|_| app_for_ov.primary_monitor())
+            {
+                let wa = mon.work_area();
+                (
+                    wa.position.x as f64 / sf,
+                    wa.position.y as f64 / sf,
+                    wa.size.width as f64 / sf,
+                    wa.size.height as f64 / sf,
+                )
+            } else {
+                (0.0, 0.0, 1920.0, 1080.0)
+            };
+            Ok(OverlayBounds {
+                x: pos.x as f64 / sf,
+                y: pos.y as f64 / sf,
+                width: size.width as f64 / sf,
+                height: size.height as f64 / sf,
+                work_x,
+                work_y,
+                work_width,
+                work_height,
+            })
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| AppError::Config(format!("调度主线程失败: {e}")))?;
+
+    rx.await
+        .map_err(|_| AppError::Config("获取浮窗边界被取消".into()))?
+}
+
+/// Applies custom drag-resized overlay bounds (logical DIPs) asynchronously on the main UI thread
+/// without enabling native `WS_THICKFRAME` (zero transparent border artifacts, zero WebView2 deadlock).
+#[tauri::command]
+pub async fn set_overlay_bounds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    persist: Option<bool>,
+) -> AppResult<()> {
+    let clamped_w = width.clamp(OVERLAY_MIN_WIDTH, 3200.0);
+    let clamped_h = height.clamp(OVERLAY_MIN_HEIGHT, 2000.0);
+    let app_for_ov = app.clone();
+
+    let _ = app.run_on_main_thread(move || {
+        let Some(ov_win) = app_for_ov.get_webview_window("overlay") else {
+            return;
+        };
+        let sf = ov_win.scale_factor().unwrap_or(1.0).max(0.5);
+        let new_w_phys = (clamped_w * sf).round().max(OVERLAY_MIN_WIDTH * sf) as u32;
+        let new_h_phys = (clamped_h * sf).round().max(OVERLAY_MIN_HEIGHT * sf) as u32;
+        let mut new_x_phys = (x * sf).round() as i32;
+        let mut new_y_phys = (y * sf).round() as i32;
+
+        if let Ok(Some(mon)) = ov_win
+            .current_monitor()
+            .or_else(|_| app_for_ov.primary_monitor())
+        {
+            let wa = mon.work_area();
+            let max_x = wa.position.x + wa.size.width as i32 - 80;
+            let min_x = wa.position.x - new_w_phys as i32 + 80;
+            let max_y = wa.position.y + wa.size.height as i32 - 60;
+            new_x_phys = new_x_phys.clamp(min_x, max_x);
+            new_y_phys = new_y_phys.clamp(wa.position.y, max_y);
+        }
+
+        let new_size = Size::Physical(PhysicalSize::new(new_w_phys, new_h_phys));
+        let new_pos = Position::Physical(tauri::PhysicalPosition::new(new_x_phys, new_y_phys));
+
+        if let (Ok(old_pos), Ok(old_size)) = (ov_win.outer_position(), ov_win.outer_size()) {
+            let pos_changed =
+                (old_pos.x - new_x_phys).abs() > 1 || (old_pos.y - new_y_phys).abs() > 1;
+            if !pos_changed {
+                let _ = ov_win.set_size(new_size);
+            } else if new_w_phys >= old_size.width || new_h_phys >= old_size.height {
+                let _ = ov_win.set_position(new_pos);
+                let _ = ov_win.set_size(new_size);
+            } else {
+                let _ = ov_win.set_size(new_size);
+                let _ = ov_win.set_position(new_pos);
+            }
+        } else {
+            let _ = ov_win.set_position(new_pos);
+            let _ = ov_win.set_size(new_size);
+        }
+    });
+
+    if persist.unwrap_or(false) {
+        let mut cfg = state.current_config();
+        let cur_scale = cfg.overlay_scale.clamp(0.6, 1.8) as f64;
+        cfg.overlay_width = Some((clamped_w / cur_scale).round().clamp(OVERLAY_MIN_WIDTH, 2400.0));
+        cfg.overlay_height = Some((clamped_h / cur_scale).round().clamp(OVERLAY_MIN_HEIGHT, 1600.0));
+        if let Ok(mut guard) = state.config.write() {
+            *guard = cfg.clone();
+        }
+        if let Ok(mut ov) = state.overlay_state.write() {
+            if ov.maximized {
+                ov.maximized = false;
+                let _ = app.emit("overlay:state", &*ov);
+            }
+        }
+        let config_path = state.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = cfg.save(&config_path);
+        });
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn reset_overlay_position(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
-    let scale = state.current_config().overlay_scale;
+    let cur_cfg = state.current_config();
+    let scale = cur_cfg.overlay_scale.clamp(0.6, 1.8);
+    let (base_w, _) = resolved_overlay_base_size(&cur_cfg);
     let app_for_ov = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(ov_win) = app_for_ov.get_webview_window("overlay") {
-            let (x, y) = compute_overlay_top_center(&app_for_ov, scale);
+            let (x, y) = compute_overlay_top_center_with_width(&app_for_ov, base_w * scale as f64);
             let _ = ov_win.set_position(Position::Logical(tauri::LogicalPosition::new(x, y)));
         }
     });
@@ -1425,6 +1638,77 @@ pub async fn export_enhanced_resume(
     std::fs::write(&out_path, body)?;
 
     Ok(Some(out_path.to_string_lossy().to_string()))
+}
+
+// ==================== Fixed Q&A (Quick Q&A Auto-Match + Instant Shortcut Trigger) ====================
+
+#[tauri::command]
+pub fn get_quick_qa_config(state: State<'_, AppState>) -> QuickQaConfig {
+    state.quick_qa_store.snapshot()
+}
+
+#[tauri::command]
+pub async fn save_quick_qa_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: QuickQaConfig,
+) -> AppResult<QuickQaConfig> {
+    let saved = state.quick_qa_store.save(config)?;
+
+    // Push updated quick buttons to floating Overlay HUD & notify Main Window immediately
+    let buttons = state.quick_qa_store.quick_buttons();
+    if let Ok(mut ov) = state.overlay_state.write() {
+        ov.quick_buttons = buttons;
+        let _ = app.emit("overlay:state", &*ov);
+    }
+    let _ = app.emit("quick_qa:updated", &saved);
+
+    // Dynamically re-register global hotkeys on a blocking worker thread so saving returns
+    // immediately and never blocks or re-enters WebView2's IPC main-thread callback.
+    let app_for_hotkeys = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(st) = app_for_hotkeys.try_state::<AppState>() {
+            crate::sync_quick_qa_hotkeys(&app_for_hotkeys, &st);
+        }
+    });
+
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn test_quick_qa_match(
+    state: State<'_, AppState>,
+    question: String,
+) -> Option<QuickQaMatchResult> {
+    let cfg = state.quick_qa_store.snapshot();
+    crate::ai::quick_qa::match_quick_qa_rules(&cfg.rules, &question)
+}
+
+#[tauri::command]
+pub async fn trigger_quick_qa(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> AppResult<()> {
+    let rule = state
+        .quick_qa_store
+        .get_rule(&rule_id)
+        .ok_or_else(|| AppError::Config(format!("未找到固定问答规则: {rule_id}")))?;
+    if rule.answer.trim().is_empty() {
+        return Err(AppError::Config("该固定问答规则尚未填写预设回答内容".into()));
+    }
+
+    let sid = state
+        .active_session_id
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let cfg = state.current_config();
+    let pipeline = state.ai_pipeline.clone();
+    let ui_tx = state.ai_event_tx.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = pipeline.trigger_quick_qa(&sid, rule, cfg, ui_tx).await;
+    });
+    Ok(())
 }
 
 #[cfg(test)]

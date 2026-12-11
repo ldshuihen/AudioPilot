@@ -1,6 +1,6 @@
 [package]
 name = "audiopilot"
-version = "0.1.1"
+version = "0.1.2"
 description = "AudioPilot: Audacity-inspired real-time recording engine with VAD auto-stop and streaming LLM auto-reply"
 authors = ["AudioPilot"]
 edition = "2021"

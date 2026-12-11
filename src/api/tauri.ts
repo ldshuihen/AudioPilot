@@ -8,8 +8,11 @@ import type {
   LevelMeterSnapshot,
   LocalServiceHealth,
   MessageRecord,
+  OverlayBounds,
   OverlayState,
   PlaybackStateSnapshot,
+  QuickQaConfig,
+  QuickQaMatchResult,
   RecordingRecord,
   RecoveredRecording,
   ResumeProfile,
@@ -105,8 +108,8 @@ export const api = {
   applyQwenPreset: () => invoke<AppConfig>("apply_qwen_preset"),
   applyDeepSeekPreset: () => invoke<AppConfig>("apply_deepseek_preset"),
   applyOfflinePreset: () => invoke<AppConfig>("apply_offline_preset"),
-  retryAiReply: (recordingId: string) =>
-    invoke<void>("retry_ai_reply", { recordingId }),
+  retryAiReply: (recordingId: string, skipQuickQa = false) =>
+    invoke<void>("retry_ai_reply", { recordingId, skipQuickQa }),
 
   // M4: Barge-in, TTS, OS Keyring & Local service health
   cancelAiReply: () => invoke<void>("cancel_ai_reply"),
@@ -131,8 +134,25 @@ export const api = {
     invoke<OverlayState>("set_overlay_scale", { scale }),
   setOverlayMaximized: (maximized: boolean) =>
     invoke<OverlayState>("set_overlay_maximized", { maximized }),
+  setOverlayShowQuestion: (enabled: boolean) =>
+    invoke<OverlayState>("set_overlay_show_question", { enabled }),
   setOverlayOpacity: (opacity: number) =>
     invoke<OverlayState>("set_overlay_opacity", { opacity }),
+  getOverlayBounds: () => invoke<OverlayBounds>("get_overlay_bounds"),
+  setOverlayBounds: (params: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    persist?: boolean;
+  }) =>
+    invoke<void>("set_overlay_bounds", {
+      x: params.x,
+      y: params.y,
+      width: params.width,
+      height: params.height,
+      persist: params.persist ?? false,
+    }),
   resetOverlayPosition: () => invoke<void>("reset_overlay_position"),
 
   // Skills (SKILL.md) management
@@ -183,6 +203,15 @@ export const api = {
     invoke<string | null>("export_enhanced_resume", {
       content: content ?? null,
     }),
+
+  // Fixed Q&A (auto voice interception + instant shortcut trigger)
+  getQuickQaConfig: () => invoke<QuickQaConfig>("get_quick_qa_config"),
+  saveQuickQaConfig: (config: QuickQaConfig) =>
+    invoke<QuickQaConfig>("save_quick_qa_config", { config }),
+  testQuickQaMatch: (question: string) =>
+    invoke<QuickQaMatchResult | null>("test_quick_qa_match", { question }),
+  triggerQuickQa: (ruleId: string) =>
+    invoke<void>("trigger_quick_qa", { ruleId }),
 };
 
 export const events = {
@@ -208,4 +237,6 @@ export const events = {
     listen<OverlayState>("overlay:state", (e) => cb(e.payload)),
   onPlayback: (cb: (pb: PlaybackStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<PlaybackStateSnapshot>("audio:playback", (e) => cb(e.payload)),
+  onQuickQaUpdated: (cb: (cfg: QuickQaConfig) => void): Promise<UnlistenFn> =>
+    listen<QuickQaConfig>("quick_qa:updated", (e) => cb(e.payload)),
 };

@@ -6,7 +6,10 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::ai::provider::{AiReplyProvider, AutoReplyRequest, ReplyStreamEvent};
+use crate::ai::provider::{
+    AiReplyProvider, AutoReplyRequest, ReplyStreamEvent, TranscriptPrefixSplitter,
+    MULTIMODAL_PLAIN_USER_PROMPT, MULTIMODAL_QUESTION_USER_PROMPT,
+};
 use crate::config::NativeAudioVendor;
 use crate::error::{AppError, AppResult};
 
@@ -58,11 +61,22 @@ impl NativeAudioProvider {
             }));
         }
 
+        let has_pre_transcript = req
+            .pre_transcribed
+            .as_ref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let user_prompt_text = if has_pre_transcript {
+            MULTIMODAL_PLAIN_USER_PROMPT
+        } else {
+            MULTIMODAL_QUESTION_USER_PROMPT
+        };
+
         let audio_b64 = BASE64.encode(&req.audio.bytes);
         contents.push(json!({
             "role": "user",
             "parts": [
-                { "text": "请严格按照系统提示词与已激活技能的要求处理这段语音。" },
+                { "text": user_prompt_text },
                 {
                     "inlineData": {
                         "mimeType": req.audio.format.mime_type(),
@@ -95,10 +109,17 @@ impl NativeAudioProvider {
 
         let mut sse = resp.bytes_stream().eventsource();
         let mut full_text = String::new();
+        let mut splitter = if !has_pre_transcript {
+            Some(TranscriptPrefixSplitter::new())
+        } else if req.quick_qa_inline_enabled {
+            Some(TranscriptPrefixSplitter::hit_only())
+        } else {
+            None
+        };
         let mut prompt_tokens = None;
         let mut output_tokens = None;
 
-        loop {
+        'gemini_sse: loop {
             let next_ev = tokio::select! {
                 _ = req.cancel.cancelled() => return Err(AppError::Cancelled),
                 ev = sse.next() => ev,
@@ -123,8 +144,17 @@ impl NativeAudioProvider {
                 for p in parts {
                     if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                         if !t.is_empty() {
-                            full_text.push_str(t);
-                            let _ = req.event_tx.send(ReplyStreamEvent::TokenDelta(t.to_string()));
+                            if let Some(sp) = splitter.as_mut() {
+                                sp.push_delta(t, &req.event_tx);
+                                if sp.hit_emitted() {
+                                    break 'gemini_sse;
+                                }
+                            } else {
+                                full_text.push_str(t);
+                                let _ = req
+                                    .event_tx
+                                    .send(ReplyStreamEvent::TokenDelta(t.to_string()));
+                            }
                         }
                     }
                 }
@@ -140,6 +170,9 @@ impl NativeAudioProvider {
             }
         }
 
+        if let Some(sp) = splitter {
+            full_text = sp.finish(&req.event_tx);
+        }
         if prompt_tokens.is_some() || output_tokens.is_some() {
             let _ = req.event_tx.send(ReplyStreamEvent::Usage {
                 prompt_tokens,
@@ -167,11 +200,22 @@ impl NativeAudioProvider {
             }));
         }
 
+        let has_pre_transcript = req
+            .pre_transcribed
+            .as_ref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let user_prompt_text = if has_pre_transcript {
+            MULTIMODAL_PLAIN_USER_PROMPT
+        } else {
+            MULTIMODAL_QUESTION_USER_PROMPT
+        };
+
         let audio_b64 = BASE64.encode(&req.audio.bytes);
         messages.push(json!({
             "role": "user",
             "content": [
-                { "type": "text", "text": "请严格按照系统提示词与已激活技能的要求处理这段语音。" },
+                { "type": "text", "text": user_prompt_text },
                 {
                     "type": "input_audio",
                     "input_audio": {
@@ -208,7 +252,13 @@ impl NativeAudioProvider {
             )));
         }
 
-        stream_openai_sse(resp, req.cancel, req.event_tx).await
+        if !has_pre_transcript {
+            stream_openai_sse_with_transcript_split(resp, req.cancel, req.event_tx).await
+        } else if req.quick_qa_inline_enabled {
+            stream_openai_sse_hit_only(resp, req.cancel, req.event_tx).await
+        } else {
+            stream_openai_sse(resp, req.cancel, req.event_tx).await
+        }
     }
 }
 
@@ -229,14 +279,56 @@ impl AiReplyProvider for NativeAudioProvider {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SseSplitMode {
+    Off,
+    QuestionAndHit,
+    HitOnly,
+}
+
 /// Reusable SSE parser for OpenAI-compatible chat completion streams (OpenAI, DeepSeek, Ollama, vLLM).
 pub async fn stream_openai_sse(
     resp: reqwest::Response,
     cancel: tokio_util::sync::CancellationToken,
     event_tx: tokio::sync::mpsc::UnboundedSender<ReplyStreamEvent>,
 ) -> AppResult<()> {
+    stream_openai_sse_inner(resp, cancel, event_tx, SseSplitMode::Off).await
+}
+
+/// Variant for direct multimodal-audio OpenAI-compatible endpoints (Qwen Omni / GPT-4o Audio)
+/// that extracts an optional leading `[提问] ...` line into `ReplyStreamEvent::TranscriptReady`
+/// and detects `[命中:<id>]` (Plan B semantic Quick Q&A) for instant stream abort.
+pub async fn stream_openai_sse_with_transcript_split(
+    resp: reqwest::Response,
+    cancel: tokio_util::sync::CancellationToken,
+    event_tx: tokio::sync::mpsc::UnboundedSender<ReplyStreamEvent>,
+) -> AppResult<()> {
+    stream_openai_sse_inner(resp, cancel, event_tx, SseSplitMode::QuestionAndHit).await
+}
+
+/// Variant for text-LLM endpoints when Plan B semantic Quick Q&A is enabled:
+/// intercepts `[命中:<id>]` at stream start and aborts immediately without altering normal text replies.
+pub async fn stream_openai_sse_hit_only(
+    resp: reqwest::Response,
+    cancel: tokio_util::sync::CancellationToken,
+    event_tx: tokio::sync::mpsc::UnboundedSender<ReplyStreamEvent>,
+) -> AppResult<()> {
+    stream_openai_sse_inner(resp, cancel, event_tx, SseSplitMode::HitOnly).await
+}
+
+async fn stream_openai_sse_inner(
+    resp: reqwest::Response,
+    cancel: tokio_util::sync::CancellationToken,
+    event_tx: tokio::sync::mpsc::UnboundedSender<ReplyStreamEvent>,
+    split_mode: SseSplitMode,
+) -> AppResult<()> {
     let mut sse = resp.bytes_stream().eventsource();
     let mut full_text = String::new();
+    let mut splitter = match split_mode {
+        SseSplitMode::Off => None,
+        SseSplitMode::QuestionAndHit => Some(TranscriptPrefixSplitter::new()),
+        SseSplitMode::HitOnly => Some(TranscriptPrefixSplitter::hit_only()),
+    };
     let mut prompt_tokens = None;
     let mut output_tokens = None;
 
@@ -269,8 +361,15 @@ pub async fn stream_openai_sse(
             .and_then(|v| v.as_str())
         {
             if !delta.is_empty() {
-                full_text.push_str(delta);
-                let _ = event_tx.send(ReplyStreamEvent::TokenDelta(delta.to_string()));
+                if let Some(sp) = splitter.as_mut() {
+                    sp.push_delta(delta, &event_tx);
+                    if sp.hit_emitted() {
+                        break;
+                    }
+                } else {
+                    full_text.push_str(delta);
+                    let _ = event_tx.send(ReplyStreamEvent::TokenDelta(delta.to_string()));
+                }
             }
         }
 
@@ -282,6 +381,10 @@ pub async fn stream_openai_sse(
                 output_tokens = Some(o);
             }
         }
+    }
+
+    if let Some(sp) = splitter {
+        full_text = sp.finish(&event_tx);
     }
 
     if prompt_tokens.is_some() || output_tokens.is_some() {
@@ -351,6 +454,8 @@ mod tests {
             },
             system_prompt: "test".into(),
             history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
             cancel: CancellationToken::new(),
             event_tx: tx,
         };

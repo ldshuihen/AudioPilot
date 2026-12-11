@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::ai::pipeline::{AiPipeline, AiPipelineEvent};
+use crate::ai::quick_qa::{QuickQaButtonItem, QuickQaStore};
 use crate::ai::resume::ResumeStore;
 use crate::ai::skills::SkillStore;
 use crate::ai::tts::TtsController;
@@ -48,11 +49,14 @@ pub struct OverlayState {
     pub enabled: bool,
     pub hide_on_capture: bool,
     pub click_through: bool,
+    pub show_question: bool,
     pub opacity: f32,
     pub scale: f32,
     pub maximized: bool,
     pub hotkey_toggle_click_through: String,
     pub model_name: Option<String>,
+    pub last_recording_id: Option<String>,
+    pub quick_buttons: Vec<QuickQaButtonItem>,
     pub user_transcript: Option<String>,
     pub reply_content: String,
     pub status: String, // "idle" | "streaming" | "done" | "cancelled" | "error"
@@ -68,11 +72,14 @@ impl OverlayState {
             enabled: cfg.overlay_enabled,
             hide_on_capture: cfg.overlay_hide_on_capture,
             click_through: cfg.overlay_click_through,
+            show_question: cfg.overlay_show_question,
             opacity: cfg.overlay_opacity.clamp(0.25, 0.95),
             scale: cfg.overlay_scale.clamp(0.6, 1.8),
             maximized: false,
             hotkey_toggle_click_through: cfg.hotkey_toggle_click_through.clone(),
             model_name: None,
+            last_recording_id: None,
+            quick_buttons: Vec::new(),
             user_transcript: None,
             reply_content: String::new(),
             status: "idle".to_string(),
@@ -91,6 +98,8 @@ pub struct AppState {
     pub block_store: BlockStore,
     pub skill_store: SkillStore,
     pub resume_store: ResumeStore,
+    pub quick_qa_store: QuickQaStore,
+    pub registered_qa_hotkeys: Arc<std::sync::Mutex<Vec<String>>>,
     pub audio_engine: AudioEngine,
     pub playback: PlaybackController,
     pub ai_pipeline: AiPipeline,
@@ -116,6 +125,7 @@ impl AppState {
         let block_store = BlockStore::new(db.clone());
         let skill_store = SkillStore::new(data_dir.join("skills"))?;
         let resume_store = ResumeStore::load_or_default(data_dir.join("resume_profile.json"))?;
+        let quick_qa_store = QuickQaStore::load_or_default(data_dir.join("quick_qa.json"))?;
 
         // M2: Crash recovery on startup (Audacity .aup3 pattern)
         let recovered = block_store.recover_unclosed_recordings()?;
@@ -128,7 +138,9 @@ impl AppState {
 
         let default_session = repo.ensure_default_session(&cfg.system_prompt, "qwen")?;
         let active_session_id = Arc::new(RwLock::new(default_session.id));
-        let overlay_state = Arc::new(RwLock::new(OverlayState::from_config(&cfg)));
+        let mut initial_overlay = OverlayState::from_config(&cfg);
+        initial_overlay.quick_buttons = quick_qa_store.quick_buttons();
+        let overlay_state = Arc::new(RwLock::new(initial_overlay));
 
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineEvent>();
         let (playback_tx, mut playback_rx) = mpsc::unbounded_channel::<PlaybackEvent>();
@@ -137,11 +149,12 @@ impl AppState {
         let audio_engine = AudioEngine::spawn(repo.clone(), block_store.clone(), engine_tx);
         let playback = PlaybackController::spawn(playback_tx);
         let tts = TtsController::spawn(audio_engine.echo_gate_flag());
-        let ai_pipeline = AiPipeline::with_skills_and_resume(
+        let ai_pipeline = AiPipeline::with_stores(
             repo.clone(),
             block_store.clone(),
             Some(skill_store.clone()),
             Some(resume_store.clone()),
+            Some(quick_qa_store.clone()),
             tts,
         );
 
@@ -156,6 +169,7 @@ impl AppState {
                 // Keep desktop Overlay HUD state synchronized in real time
                 let should_show_overlay = match &ev {
                     AiPipelineEvent::ProcessingStarted {
+                        recording_id,
                         user_message,
                         assistant_message,
                         ..
@@ -165,9 +179,15 @@ impl AppState {
                             ov.enabled = cur_cfg.overlay_enabled;
                             ov.hide_on_capture = cur_cfg.overlay_hide_on_capture;
                             ov.click_through = cur_cfg.overlay_click_through;
+                            ov.show_question = cur_cfg.overlay_show_question;
                             ov.opacity = cur_cfg.overlay_opacity.clamp(0.25, 0.95);
                             ov.scale = cur_cfg.overlay_scale.clamp(0.6, 1.8);
                             ov.model_name = assistant_message.model_name.clone();
+                            ov.last_recording_id = if recording_id.trim().is_empty() {
+                                None
+                            } else {
+                                Some(recording_id.clone())
+                            };
                             ov.user_transcript = user_message
                                 .transcript
                                 .clone()
@@ -197,11 +217,15 @@ impl AppState {
                     }
                     AiPipelineEvent::ReplyCompleted {
                         full_text,
+                        model_name,
                         ttft_ms,
                         total_ms,
                         ..
                     } => {
                         if let Ok(mut ov) = overlay_for_ai.write() {
+                            if let Some(m) = model_name {
+                                ov.model_name = Some(m.clone());
+                            }
                             ov.reply_content = full_text.clone();
                             ov.status = "done".to_string();
                             ov.ttft_ms = *ttft_ms;
@@ -396,6 +420,8 @@ impl AppState {
             block_store,
             skill_store,
             resume_store,
+            quick_qa_store,
+            registered_qa_hotkeys: Arc::new(std::sync::Mutex::new(Vec::new())),
             audio_engine,
             playback,
             ai_pipeline,

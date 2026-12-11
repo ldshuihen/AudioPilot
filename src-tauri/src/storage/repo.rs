@@ -381,6 +381,16 @@ impl Repository {
         Ok(rec)
     }
 
+    pub fn update_message_model_name(&self, message_id: &str, model_name: &str) -> AppResult<()> {
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET model_name = ?1 WHERE id = ?2",
+                params![model_name, message_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn finalize_message(
         &self,
         message_id: &str,

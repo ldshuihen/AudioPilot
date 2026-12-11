@@ -63,6 +63,17 @@ const DEFAULT_SKILLS: &[(&str, &str, &str, &str)] = &[
          请保留说话人的全部原意，去除“嗯、啊、那个、然后、就是说”等口语冗余词与卡顿重复，\n\
          将内容改写为条理清晰、自然得体的书面文字，直接输出润色后的正文即可。",
     ),
+    (
+        "english-reply",
+        "英文提问与英文回答",
+        "强制使用清晰地道的英文回答英文提问（同步在浮窗保留英文原问句，自动将中文简历履历转为英文表达）",
+        "You have activated the [English Q&A / Interview Mode] skill. This language rule takes priority over any Chinese-output instructions in the base system prompt.\n\n\
+         Rules:\n\
+         1. **Strict English Output**: Respond strictly in clear, natural, spoken English (use first person \"I...\" for interviews). Do NOT switch back to Chinese unless explicitly asked to translate.\n\
+         2. **Preserve English Question**: When outputting the `[提问]` header line, transcribe the speaker's original question faithfully in English (do NOT translate the question into Chinese).\n\
+         3. **Technical & Resume Grounding**: Auto-correct minor speech recognition errors using software engineering context (Java, JVM, Spring, MySQL, Redis, distributed systems, cloud). When asked about personal background or projects, strictly rely on the injected Resume Profile—express any Chinese facts naturally in idiomatic English without fabricating details.\n\
+         4. **Overlay-Friendly Structure**: Skip greetings and do not repeat the question in the answer body. Start with a 1-sentence core takeaway, followed by 3–4 short, scannable spoken bullet points suitable for quick reading on the floating HUD.",
+    ),
 ];
 
 /// File-backed `SKILL.md` store compatible with standard YAML-frontmatter Agent Skills.

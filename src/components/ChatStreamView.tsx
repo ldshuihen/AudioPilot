@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Square,
   VolumeX,
+  Zap,
 } from "lucide-react";
 import type { MessageRecord } from "../types/audio";
 
@@ -17,7 +18,7 @@ interface ChatStreamViewProps {
   isStreaming: boolean;
   onInspectWaveform: (recordingId: string) => void;
   onExportWav: (recordingId: string) => void;
-  onRetryRecording: (recordingId: string) => void;
+  onRetryRecording: (recordingId: string, skipQuickQa?: boolean) => void;
   onCancelStream: () => void;
   onStopTts: () => void;
 }
@@ -60,13 +61,23 @@ export const ChatStreamView: React.FC<ChatStreamViewProps> = ({
     <div className="chat-scroll">
       {messages.map((m) => {
         const isUser = m.role === "user";
+        const isQuickQa = !isUser && Boolean(m.model_name?.startsWith("quick-qa:"));
+        const displayModel = isQuickQa
+          ? `固定问答 · ${m.model_name!.slice("quick-qa:".length)}`
+          : m.model_name || "AI 自动回复";
         return (
           <div key={m.id} className={`msg-card ${isUser ? "user" : "assistant"}`}>
             <div className="msg-header">
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {isUser ? <Mic size={13} color="#38bdf8" /> : <Bot size={13} color="#818cf8" />}
-                <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                  {isUser ? "录音输入" : m.model_name || "AI 自动回复"}
+                {isUser ? (
+                  <Mic size={13} color="#38bdf8" />
+                ) : isQuickQa ? (
+                  <Zap size={13} color="#f59e0b" />
+                ) : (
+                  <Bot size={13} color="#818cf8" />
+                )}
+                <span style={{ fontWeight: 600, color: isQuickQa ? "#fcd34d" : "var(--text-primary)" }}>
+                  {isUser ? "录音输入" : displayModel}
                 </span>
                 {!isUser && m.ttft_ms !== null && (
                   <span>· 首字 {m.ttft_ms}ms</span>
@@ -98,10 +109,10 @@ export const ChatStreamView: React.FC<ChatStreamViewProps> = ({
                     </button>
                     <button
                       className="icon-chip"
-                      onClick={() => onRetryRecording(m.recording_id!)}
-                      title="重新调用大模型"
+                      onClick={() => onRetryRecording(m.recording_id!, isQuickQa)}
+                      title={isQuickQa ? "跳过固定问答规则，改用大模型重新回答此录音" : "重新调用大模型"}
                     >
-                      <RefreshCw size={11} /> 重试
+                      <RefreshCw size={11} /> {isQuickQa ? "改用大模型" : "重试"}
                     </button>
                   </>
                 )}

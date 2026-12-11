@@ -3,9 +3,11 @@ use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::ai::native_audio::{stream_openai_sse, truncate_err};
+use crate::ai::native_audio::{stream_openai_sse, stream_openai_sse_hit_only, truncate_err};
 use crate::ai::provider::{AiReplyProvider, AutoReplyRequest, ReplyStreamEvent};
+use crate::audio::encoder::EncodedAudio;
 use crate::error::{AppError, AppResult};
+use tokio_util::sync::CancellationToken;
 
 /// Route B: ASR + LLM Cascade Provider.
 /// Compatible with cloud OpenAI/DeepSeek/Groq AND 100% offline local whisper-server + Ollama!
@@ -18,6 +20,65 @@ pub struct AsrCascadeProvider {
     llm_base_url: String,
     llm_model: String,
     llm_api_key: String,
+}
+
+/// Reusable OpenAI/Whisper-compatible `/audio/transcriptions` helper (also used by Quick Q&A pre-check).
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_openai_asr(
+    client: &Client,
+    asr_base_url: &str,
+    asr_model: &str,
+    asr_language: &str,
+    asr_api_key: &str,
+    audio: &EncodedAudio,
+    cancel: &CancellationToken,
+) -> AppResult<String> {
+    let url = format!("{}/audio/transcriptions", asr_base_url.trim_end_matches('/'));
+    let filename = format!("recording.{}", audio.format.file_extension());
+
+    let file_part = Part::bytes(audio.bytes.clone())
+        .file_name(filename)
+        .mime_str(audio.format.mime_type())
+        .map_err(|e| AppError::Ai(format!("Invalid MIME type: {e}")))?;
+
+    let mut form = Form::new()
+        .part("file", file_part)
+        .text("model", asr_model.to_string())
+        .text("response_format", "json");
+
+    if !asr_language.trim().is_empty() && asr_language != "auto" {
+        form = form.text("language", asr_language.to_string());
+    }
+
+    let mut builder = client.post(&url).multipart(form);
+    if !asr_api_key.trim().is_empty() {
+        builder = builder.bearer_auth(asr_api_key);
+    }
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = builder.send() => res?,
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Ai(format!(
+            "ASR endpoint error ({status}): {}",
+            truncate_err(&text)
+        )));
+    }
+
+    let body_text = resp.text().await?;
+    let val: Value = serde_json::from_str(&body_text)
+        .map_err(|e| AppError::Ai(format!("Invalid ASR JSON: {e}")))?;
+
+    Ok(val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string())
 }
 
 impl AsrCascadeProvider {
@@ -45,54 +106,16 @@ impl AsrCascadeProvider {
     }
 
     async fn transcribe(&self, req: &AutoReplyRequest) -> AppResult<String> {
-        let url = format!("{}/audio/transcriptions", self.asr_base_url);
-        let filename = format!("recording.{}", req.audio.format.file_extension());
-
-        let file_part = Part::bytes(req.audio.bytes.clone())
-            .file_name(filename)
-            .mime_str(req.audio.format.mime_type())
-            .map_err(|e| AppError::Ai(format!("Invalid MIME type: {e}")))?;
-
-        let mut form = Form::new()
-            .part("file", file_part)
-            .text("model", self.asr_model.clone())
-            .text("response_format", "json");
-
-        if !self.asr_language.trim().is_empty() && self.asr_language != "auto" {
-            form = form.text("language", self.asr_language.clone());
-        }
-
-        let mut builder = self.client.post(&url).multipart(form);
-        if !self.asr_api_key.trim().is_empty() {
-            builder = builder.bearer_auth(&self.asr_api_key);
-        }
-
-        let resp = tokio::select! {
-            _ = req.cancel.cancelled() => return Err(AppError::Cancelled),
-            res = builder.send() => res?,
-        };
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(AppError::Ai(format!(
-                "ASR endpoint error ({status}): {}",
-                truncate_err(&text)
-            )));
-        }
-
-        let body_text = resp.text().await?;
-        let val: Value = serde_json::from_str(&body_text)
-            .map_err(|e| AppError::Ai(format!("Invalid ASR JSON: {e}")))?;
-
-        let transcript = val
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        Ok(transcript)
+        transcribe_openai_asr(
+            &self.client,
+            &self.asr_base_url,
+            &self.asr_model,
+            &self.asr_language,
+            &self.asr_api_key,
+            &req.audio,
+            &req.cancel,
+        )
+        .await
     }
 }
 
@@ -103,18 +126,27 @@ impl AiReplyProvider for AsrCascadeProvider {
     }
 
     async fn stream_reply(&self, req: AutoReplyRequest) -> AppResult<()> {
-        // Step 1: ASR transcription
-        let transcript = self.transcribe(&req).await?;
-        if transcript.is_empty() {
-            return Err(AppError::Ai(
-                "语音转写结果为空（未识别到有效人声），已跳过自动回复".into(),
-            ));
-        }
-
-        // Immediately emit transcript so user bubble displays text while LLM starts generating
-        let _ = req
-            .event_tx
-            .send(ReplyStreamEvent::TranscriptReady(transcript.clone()));
+        // Step 1: Reuse pre-transcribed text from Quick Q&A pre-check if available, else call ASR
+        let transcript = if let Some(pre) = req
+            .pre_transcribed
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            pre.to_string()
+        } else {
+            let t = self.transcribe(&req).await?;
+            if t.is_empty() {
+                return Err(AppError::Ai(
+                    "语音转写结果为空（未识别到有效人声），已跳过自动回复".into(),
+                ));
+            }
+            // Immediately emit transcript so user bubble displays text while LLM starts generating
+            let _ = req
+                .event_tx
+                .send(ReplyStreamEvent::TranscriptReady(t.clone()));
+            t
+        };
 
         // Step 2: Chat Completion SSE streaming (OpenAI / DeepSeek / Ollama / vLLM)
         let url = format!("{}/chat/completions", self.llm_base_url);
@@ -161,7 +193,11 @@ impl AiReplyProvider for AsrCascadeProvider {
             )));
         }
 
-        stream_openai_sse(resp, req.cancel, req.event_tx).await
+        if req.quick_qa_inline_enabled {
+            stream_openai_sse_hit_only(resp, req.cancel, req.event_tx).await
+        } else {
+            stream_openai_sse(resp, req.cancel, req.event_tx).await
+        }
     }
 }
 
@@ -229,6 +265,8 @@ mod tests {
             },
             system_prompt: "sys".into(),
             history: vec![],
+            pre_transcribed: None,
+            quick_qa_inline_enabled: false,
             cancel: CancellationToken::new(),
             event_tx: tx,
         };

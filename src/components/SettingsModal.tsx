@@ -19,19 +19,23 @@ import {
   Wand2,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
 import {
   isQwenRealtimeModel,
   QWEN_MODEL_OPTIONS,
   type AppConfig,
   type LocalServiceHealth,
+  type QuickQaConfig,
+  type QuickQaMatchResult,
+  type QuickQaRule,
   type ResumeProfile,
   type SecretStatus,
   type SkillRecord,
   type UpsertSkillInput,
 } from "../types/audio";
 
-export type SettingsTabKey = "ai" | "resume" | "skills" | "vad" | "secrets" | "tts";
+export type SettingsTabKey = "ai" | "resume" | "quick_qa" | "skills" | "vad" | "secrets" | "tts";
 
 const SYSTEM_PROMPT_PRESETS: Array<{ id: string; label: string; prompt: string }> = [
   {
@@ -72,6 +76,7 @@ interface SettingsModalProps {
   skills: SkillRecord[];
   skillsDir: string;
   resumeProfile: ResumeProfile;
+  quickQaConfig: QuickQaConfig;
   localHealth: LocalServiceHealth | null;
   onSaveConfig: (cfg: AppConfig) => Promise<void>;
   onApplyOfflinePreset: () => Promise<void>;
@@ -96,6 +101,9 @@ interface SettingsModalProps {
     extraInstructions: string;
   }) => Promise<ResumeProfile>;
   onExportEnhancedResume: (content: string) => Promise<string | null>;
+  onSaveQuickQa: (cfg: QuickQaConfig) => Promise<QuickQaConfig>;
+  onTestQuickQaMatch: (question: string) => Promise<QuickQaMatchResult | null>;
+  onTriggerQuickQa: (ruleId: string) => Promise<void>;
   onRefreshLocalHealth: () => Promise<void>;
   onClose: () => void;
 }
@@ -134,6 +142,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   skills,
   skillsDir,
   resumeProfile,
+  quickQaConfig,
   localHealth,
   onSaveConfig,
   onApplyOfflinePreset,
@@ -147,6 +156,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAnalyzeResume,
   onEnhanceResume,
   onExportEnhancedResume,
+  onSaveQuickQa,
+  onTestQuickQaMatch,
+  onTriggerQuickQa,
   onRefreshLocalHealth,
   onClose,
 }) => {
@@ -174,7 +186,134 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [editingSkill, setEditingSkill] = useState<UpsertSkillInput | null>(null);
   const [skillEnableNow, setSkillEnableNow] = useState(true);
+  const [qaDraft, setQaDraft] = useState<QuickQaConfig>(quickQaConfig);
+  const [editingQaRule, setEditingQaRule] = useState<QuickQaRule | null>(null);
+  const [editingQaKeywordsText, setEditingQaKeywordsText] = useState<string>("");
+  const [qaTestQuestion, setQaTestQuestion] = useState<string>("");
+  const [qaTestResult, setQaTestResult] = useState<{
+    tested: boolean;
+    hit: QuickQaMatchResult | null;
+  }>({ tested: false, hit: null });
+  const [qaSaving, setQaSaving] = useState(false);
+  const [qaStatusMsg, setQaStatusMsg] = useState<{
+    kind: "info" | "error";
+    text: string;
+  } | null>(null);
   const modalBodyRef = useRef<HTMLDivElement | null>(null);
+  const qaEditorRef = useRef<HTMLDivElement | null>(null);
+  const qaTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const qaAnswerInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const pickNextUnusedQaHotkey = (rules: QuickQaRule[]): string => {
+    const used = new Set(
+      rules.map((r) => (r.hotkey || "").trim().toLowerCase()).filter(Boolean)
+    );
+    for (let i = 1; i <= 9; i++) {
+      const candidate = `Alt+${i}`;
+      if (!used.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+    return "";
+  };
+
+  const focusQaEditor = () => {
+    requestAnimationFrame(() => {
+      qaEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      qaTitleInputRef.current?.focus();
+    });
+  };
+
+  const saveQuickQaPatch = async (
+    nextCfg: QuickQaConfig,
+    successText?: string
+  ): Promise<QuickQaConfig | null> => {
+    setQaSaving(true);
+    setQaStatusMsg(null);
+    try {
+      const saved = await onSaveQuickQa(nextCfg);
+      setQaDraft(saved);
+      if (successText) {
+        setQaStatusMsg({ kind: "info", text: successText });
+      }
+      return saved;
+    } catch (err) {
+      setQaStatusMsg({
+        kind: "error",
+        text: `保存固定问答失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+      return null;
+    } finally {
+      setQaSaving(false);
+    }
+  };
+
+  const persistEditingQaRule = async (): Promise<boolean> => {
+    if (!editingQaRule) return true;
+    const cleanTitle = editingQaRule.title.trim();
+    const cleanAnswer = editingQaRule.answer.trim();
+    if (!cleanTitle) {
+      setQaStatusMsg({
+        kind: "error",
+        text: "请先填写「规则名称」（例如：姓名与学校 / 离职原因），再点击保存。",
+      });
+      requestAnimationFrame(() => {
+        qaEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        qaTitleInputRef.current?.focus();
+      });
+      return false;
+    }
+    if (!cleanAnswer) {
+      setQaStatusMsg({
+        kind: "error",
+        text: "请先填写「预设回答内容」，再点击保存。",
+      });
+      requestAnimationFrame(() => {
+        qaEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        qaAnswerInputRef.current?.focus();
+      });
+      return false;
+    }
+
+    const parsedKeywords = editingQaKeywordsText
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const maxCharsRaw = Number(editingQaRule.max_question_chars);
+    const priorityRaw = Number(editingQaRule.priority);
+    const finalRule: QuickQaRule = {
+      ...editingQaRule,
+      id: (editingQaRule.id || "").trim(),
+      title: cleanTitle,
+      trigger_description: (editingQaRule.trigger_description || "").trim(),
+      keywords: parsedKeywords,
+      answer: editingQaRule.answer,
+      hotkey: (editingQaRule.hotkey || "").trim(),
+      max_question_chars: Number.isFinite(maxCharsRaw) ? Math.max(0, Math.trunc(maxCharsRaw)) : 36,
+      priority: Number.isFinite(priorityRaw) ? Math.trunc(priorityRaw) : 10,
+    };
+
+    const exists =
+      Boolean(finalRule.id) && qaDraft.rules.some((r) => r.id === finalRule.id);
+    const nextRules = exists
+      ? qaDraft.rules.map((r) => (r.id === finalRule.id ? finalRule : r))
+      : [...qaDraft.rules, finalRule];
+    const nextCfg: QuickQaConfig = {
+      auto_match_enabled: Boolean(qaDraft.auto_match_enabled),
+      match_mode: qaDraft.match_mode || "semantic_router",
+      asr_precheck_mode: qaDraft.asr_precheck_mode || "auto",
+      rules: nextRules,
+    };
+
+    const saved = await saveQuickQaPatch(
+      nextCfg,
+      `已保存固定问答「${finalRule.title}」并立即生效`
+    );
+    if (!saved) return false;
+    setEditingQaRule(null);
+    setEditingQaKeywordsText("");
+    return true;
+  };
 
   useEffect(() => {
     if (modalBodyRef.current) {
@@ -191,10 +330,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [resumeProfile]);
 
   useEffect(() => {
+    setQaDraft(quickQaConfig);
+  }, [quickQaConfig]);
+
+  useEffect(() => {
     onRefreshLocalHealth();
   }, []);
 
   const handleSave = async () => {
+    if (editingQaRule) {
+      const hasDraftInput =
+        Boolean(editingQaRule.id) ||
+        Boolean(editingQaRule.title.trim()) ||
+        Boolean(editingQaRule.answer.trim()) ||
+        Boolean((editingQaRule.trigger_description || "").trim()) ||
+        Boolean(editingQaKeywordsText.trim());
+      if (hasDraftInput) {
+        const qaSaved = await persistEditingQaRule();
+        if (!qaSaved) {
+          setTab("quick_qa");
+          return;
+        }
+      }
+    }
     setSaving(true);
     try {
       await onSaveConfig(draft);
@@ -229,6 +387,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {resumeProfile.enabled_in_prompt && resumeProfile.profile_markdown.trim()
               ? "✓"
               : ""}
+          </button>
+          <button
+            className={`modal-tab ${tab === "quick_qa" ? "active" : ""}`}
+            onClick={() => setTab("quick_qa")}
+          >
+            固定问答 ({qaDraft.rules.filter((r) => r.enabled || r.show_quick_button).length})
           </button>
           <button
             className={`modal-tab ${tab === "skills" ? "active" : ""}`}
@@ -322,6 +486,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }
                 />
                 自动弹出屏幕顶部置顶回复浮窗（可拖动、支持共享隐身与 Ctrl+Shift+P 切换鼠标穿透）
+              </label>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draft.overlay_show_question ?? true}
+                  onChange={(e) =>
+                    setDraft({ ...draft, overlay_show_question: e.target.checked })
+                  }
+                />
+                浮窗顶部显示提问者的问题（也可在浮窗右上角「提问」按钮或提问栏 × 随时手动关闭/开启）
               </label>
 
               <div className="field-grid">
@@ -1264,6 +1439,610 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </>
           )}
 
+          {tab === "quick_qa" && (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border)",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ fontSize: 12, flex: "1 1 320px" }}>
+                  <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                    <Zap size={14} color="#f59e0b" />
+                    固定问答直出（大模型语义直判秒替换 + 浮窗按钮 / 全局热键 0ms 秒出）
+                  </div>
+                  <div style={{ color: "var(--text-muted)", marginTop: 3 }}>
+                    仅保存在本机 quick_qa.json（绝不打包上传）；语义直判模式仅向模型传递规则 ID 与触发场景，
+                    <strong>绝不发送你的真实预设答案正文</strong>。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    setQaStatusMsg(null);
+                    setEditingQaRule({
+                      id: "",
+                      title: "",
+                      trigger_description: "",
+                      keywords: [],
+                      answer: "",
+                      enabled: true,
+                      show_quick_button: true,
+                      hotkey: pickNextUnusedQaHotkey(qaDraft.rules),
+                      max_question_chars: 36,
+                      priority: 10,
+                    });
+                    setEditingQaKeywordsText("");
+                    focusQaEditor();
+                  }}
+                >
+                  <Plus size={13} /> 新增固定问答
+                </button>
+              </div>
+
+              {qaStatusMsg && (
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: 8,
+                    fontSize: 12,
+                    background:
+                      qaStatusMsg.kind === "error"
+                        ? "rgba(239, 68, 68, 0.14)"
+                        : "rgba(16, 185, 129, 0.14)",
+                    border:
+                      qaStatusMsg.kind === "error"
+                        ? "1px solid rgba(248, 113, 113, 0.5)"
+                        : "1px solid rgba(52, 211, 153, 0.45)",
+                    color: qaStatusMsg.kind === "error" ? "#fca5a5" : "#6ee7b7",
+                  }}
+                >
+                  {qaStatusMsg.text}
+                </div>
+              )}
+
+              {/* Create / Edit Rule Editor (placed right under top bar so it is immediately visible) */}
+              {editingQaRule && (
+                <div
+                  ref={qaEditorRef}
+                  style={{
+                    padding: 14,
+                    borderRadius: 10,
+                    background: "rgba(245, 158, 11, 0.08)",
+                    border: "1px solid rgba(251, 191, 36, 0.45)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>
+                      {editingQaRule.id ? "编辑固定问答规则" : "新建固定问答规则"}
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: "4px 10px", fontSize: 12 }}
+                        onClick={() => {
+                          setEditingQaRule(null);
+                          setQaStatusMsg(null);
+                        }}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ padding: "4px 10px", fontSize: 12 }}
+                        disabled={qaSaving}
+                        onClick={() => {
+                          void persistEditingQaRule();
+                        }}
+                      >
+                        <Check size={13} /> {qaSaving ? "保存中..." : "保存规则并立即生效"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field-grid">
+                    <div className="field">
+                      <label>
+                        规则名称 <span style={{ color: "#f87171" }}>*</span>
+                        （必填，也用于快捷按钮文字）
+                      </label>
+                      <input
+                        ref={qaTitleInputRef}
+                        className="input-control"
+                        placeholder="例如：姓名与学校 / 自我介绍 / 离职原因"
+                        value={editingQaRule.title}
+                        onChange={(e) =>
+                          setEditingQaRule({ ...editingQaRule, title: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>全局秒出热键（可选，例如 Alt+1 ~ Alt+9）</label>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <input
+                          className="input-control"
+                          style={{ flex: 1 }}
+                          placeholder="留空不绑定，如 Alt+1"
+                          value={editingQaRule.hotkey}
+                          onChange={(e) =>
+                            setEditingQaRule({ ...editingQaRule, hotkey: e.target.value })
+                          }
+                        />
+                        {["Alt+1", "Alt+2", "Alt+3"].map((hk) => (
+                          <button
+                            key={hk}
+                            type="button"
+                            className="icon-chip"
+                            onClick={() => setEditingQaRule({ ...editingQaRule, hotkey: hk })}
+                          >
+                            {hk}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="field full">
+                      <label>
+                        触发场景描述（给方案 B 大模型语义判断使用，写清楚“问什么才触发、什么不触发”）
+                      </label>
+                      <textarea
+                        rows={2}
+                        className="textarea-control"
+                        placeholder="例如：当面试官问我的真实姓名、怎么称呼、本科/硕士毕业学校或学历专业时触发（问学校期间做的技术项目细节时不要触发）"
+                        value={editingQaRule.trigger_description || ""}
+                        onChange={(e) =>
+                          setEditingQaRule({
+                            ...editingQaRule,
+                            trigger_description: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="field full">
+                      <label>
+                        参考触发关键词（可选，方案 B 中作语义参考词；关键词模式中逗号分隔，<code>+</code>{" "}
+                        表示同时包含，<code>=</code> 表示精确匹配）
+                      </label>
+                      <input
+                        className="input-control"
+                        placeholder="例如：叫什么名字, 哪个学校, 毕业院校, 毕业+学校"
+                        value={editingQaKeywordsText}
+                        onChange={(e) => setEditingQaKeywordsText(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>防误触最大问句字数（0 表示不限，推荐 25~40）</label>
+                      <input
+                        type="number"
+                        className="input-control"
+                        min={0}
+                        max={200}
+                        step={1}
+                        value={editingQaRule.max_question_chars}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          setEditingQaRule({
+                            ...editingQaRule,
+                            max_question_chars: Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0,
+                          });
+                        }}
+                      />
+                      <span className="field-hint">
+                        避免长技术题顺带提到“学校/项目”时误触发短答
+                      </span>
+                    </div>
+                    <div className="field">
+                      <label>匹配优先级（数值越大越优先）</label>
+                      <input
+                        type="number"
+                        className="input-control"
+                        step={1}
+                        value={editingQaRule.priority}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          setEditingQaRule({
+                            ...editingQaRule,
+                            priority: Number.isFinite(n) ? Math.trunc(n) : 0,
+                          });
+                        }}
+                      />
+                    </div>
+                    <div className="field full">
+                      <label>
+                        预设回答内容 <span style={{ color: "#f87171" }}>*</span>
+                        （必填，支持 Markdown，命中或按热键后直接推到浮窗）
+                      </label>
+                      <textarea
+                        ref={qaAnswerInputRef}
+                        rows={5}
+                        className="textarea-control"
+                        placeholder="输入你准备好的标准回答..."
+                        value={editingQaRule.answer}
+                        onChange={(e) =>
+                          setEditingQaRule({ ...editingQaRule, answer: e.target.value })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={editingQaRule.enabled}
+                          onChange={(e) =>
+                            setEditingQaRule({ ...editingQaRule, enabled: e.target.checked })
+                          }
+                        />
+                        启用语音自动命中
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={editingQaRule.show_quick_button}
+                          onChange={(e) =>
+                            setEditingQaRule({
+                              ...editingQaRule,
+                              show_quick_button: e.target.checked,
+                            })
+                          }
+                        />
+                        在浮窗/主界面显示快捷按钮
+                      </label>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        onClick={() => {
+                          setEditingQaRule(null);
+                          setQaStatusMsg(null);
+                        }}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={qaSaving}
+                        onClick={() => {
+                          void persistEditingQaRule();
+                        }}
+                      >
+                        <Check size={13} /> {qaSaving ? "保存中..." : "保存规则并立即生效"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="field-grid">
+                <div className="field full">
+                  <label className="checkbox-row" style={{ marginTop: 2 }}>
+                    <input
+                      type="checkbox"
+                      checked={qaDraft.auto_match_enabled}
+                      disabled={qaSaving}
+                      onChange={async (e) => {
+                        const next = { ...qaDraft, auto_match_enabled: e.target.checked };
+                        setQaDraft(next);
+                        await saveQuickQaPatch(next);
+                      }}
+                    />
+                    启用语音自动命中固定问答（命中后立即返回你的标准预设稿，不让模型自由发挥）
+                  </label>
+                </div>
+
+                <div
+                  className={
+                    (qaDraft.match_mode || "semantic_router") !== "semantic_inline"
+                      ? "field"
+                      : "field full"
+                  }
+                >
+                  <label>自动触发判断方案</label>
+                  <select
+                    className="select-control"
+                    disabled={qaSaving}
+                    value={qaDraft.match_mode || "semantic_router"}
+                    onChange={async (e) => {
+                      const next = { ...qaDraft, match_mode: e.target.value };
+                      setQaDraft(next);
+                      await saveQuickQaPatch(next);
+                    }}
+                  >
+                    <option value="semantic_router">
+                      独立 0 温度语义路由器（推荐 · ASR 转写 + 隔离分类器严格判别，未命中才问主模型，防乱命中）
+                    </option>
+                    <option value="semantic_inline">
+                      大模型原声语义直判（单次请求内联判别；规则较多或轻量模型下易误触）
+                    </option>
+                    <option value="keyword_asr">
+                      纯关键词拦截：前置轻量 ASR + 本地关键词规则（命中时完全不请求模型）
+                    </option>
+                  </select>
+                  <span className="field-hint">
+                    {(qaDraft.match_mode || "semantic_router") === "semantic_router"
+                      ? "先用轻量 ASR 精准转写提问原话（自动带入规则热词纠偏），再由独立 0 温度非思考分类器（不混入简历/系统提示词，置信度 ≥ 0.72 才命中）判断；命中即秒出本地预设稿，未命中则由主模型纯净作答"
+                      : qaDraft.match_mode === "semantic_inline"
+                        ? "主模型直接听原声判断意图；若命中输出 [命中:ID] 标记后中止流并替换为本地预设答案（预设答案本身绝不发给模型）"
+                        : "先调用轻量 ASR 转写文本，再用本地关键词规则匹配，命中直接拦截"}
+                  </span>
+                </div>
+
+                {(qaDraft.match_mode || "semantic_router") !== "semantic_inline" && (
+                  <div className="field">
+                    <label>前置轻量转写来源（Qwen/Gemini 模式）</label>
+                    <select
+                      className="select-control"
+                      disabled={qaSaving}
+                      value={qaDraft.asr_precheck_mode}
+                      onChange={async (e) => {
+                        const next = { ...qaDraft, asr_precheck_mode: e.target.value };
+                        setQaDraft(next);
+                        await saveQuickQaPatch(next);
+                      }}
+                    >
+                      <option value="auto">自动选择（Qwen 优先 qwen3-asr-flash → DeepSeek ASR → 自定义）</option>
+                      <option value="qwen_asr">通义千问 qwen3-asr-flash（复用 Qwen Key）</option>
+                      <option value="deepseek">DeepSeek /v1/tools/asr（复用 DeepSeek Key）</option>
+                      <option value="custom_asr">自定义 / 本地 whisper-server ASR</option>
+                      <option value="off">仅在 DeepSeek / ASR 级联模式使用（直连模式回退内联判断）</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Match Tester (keyword mode) */}
+              {qaDraft.match_mode === "keyword_asr" && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "9px 12px",
+                    borderRadius: 10,
+                    background: "var(--bg-base)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <input
+                      className="input-control"
+                      style={{ flex: 1 }}
+                      placeholder="输入一句模拟提问测试本地关键词是否命中，例如：请问你是哪个学校毕业的？"
+                      value={qaTestQuestion}
+                      onChange={(e) => setQaTestQuestion(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === "Enter" && qaTestQuestion.trim()) {
+                          const hit = await onTestQuickQaMatch(qaTestQuestion.trim());
+                          setQaTestResult({ tested: true, hit });
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={!qaTestQuestion.trim()}
+                      onClick={async () => {
+                        const hit = await onTestQuickQaMatch(qaTestQuestion.trim());
+                        setQaTestResult({ tested: true, hit });
+                      }}
+                    >
+                      测试匹配
+                    </button>
+                  </div>
+                  {qaTestResult.tested && (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: qaTestResult.hit ? "#6ee7b7" : "var(--text-muted)",
+                      }}
+                    >
+                      {qaTestResult.hit
+                        ? `✅ 命中规则「${qaTestResult.hit.rule.title}」（触发条件：${qaTestResult.hit.matched_expression}）→ 将跳过大模型直接返回预设答案`
+                        : "未命中任何已启用的本地关键词规则（将正常交给大模型回答）"}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Rules List */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {qaDraft.rules.length === 0 ? (
+                  <div
+                    style={{
+                      padding: 20,
+                      textAlign: "center",
+                      color: "var(--text-muted)",
+                      fontSize: 12.5,
+                      borderRadius: 10,
+                      border: "1px dashed var(--border)",
+                    }}
+                  >
+                    暂无固定问答规则，点击右上角「新增固定问答」添加常用问题标准答案。
+                  </div>
+                ) : (
+                  qaDraft.rules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      style={{
+                        padding: "11px 13px",
+                        borderRadius: 10,
+                        background:
+                          rule.enabled || rule.show_quick_button
+                            ? "rgba(245, 158, 11, 0.08)"
+                            : "var(--bg-elevated)",
+                        border:
+                          rule.enabled || rule.show_quick_button
+                            ? "1px solid rgba(251, 191, 36, 0.4)"
+                            : "1px solid var(--border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 600, fontSize: 13 }}>{rule.title}</span>
+                          {rule.hotkey && (
+                            <span
+                              style={{
+                                fontSize: 11,
+                                padding: "1px 6px",
+                                borderRadius: 5,
+                                background: "rgba(251, 191, 36, 0.16)",
+                                color: "#fde68a",
+                                border: "1px solid rgba(251, 191, 36, 0.35)",
+                              }}
+                            >
+                              热键 {rule.hotkey}
+                            </span>
+                          )}
+                          {rule.max_question_chars > 0 && (
+                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              ≤{rule.max_question_chars}字防误触
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className={rule.enabled ? "btn-primary" : "btn-ghost"}
+                            style={{ padding: "3px 9px", fontSize: 11 }}
+                            disabled={qaSaving}
+                            onClick={async () => {
+                              const nextCfg = {
+                                ...qaDraft,
+                                rules: qaDraft.rules.map((r) =>
+                                  r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                                ),
+                              };
+                              await saveQuickQaPatch(nextCfg);
+                            }}
+                          >
+                            {rule.enabled ? "自动命中: 开" : "自动命中: 关"}
+                          </button>
+                          <button
+                            type="button"
+                            className={rule.show_quick_button ? "btn-primary" : "btn-ghost"}
+                            style={{ padding: "3px 9px", fontSize: 11 }}
+                            disabled={qaSaving}
+                            onClick={async () => {
+                              const nextCfg = {
+                                ...qaDraft,
+                                rules: qaDraft.rules.map((r) =>
+                                  r.id === rule.id
+                                    ? { ...r, show_quick_button: !r.show_quick_button }
+                                    : r
+                                ),
+                              };
+                              await saveQuickQaPatch(nextCfg);
+                            }}
+                          >
+                            {rule.show_quick_button ? "快捷按钮: 开" : "快捷按钮: 关"}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-chip"
+                            onClick={() => onTriggerQuickQa(rule.id)}
+                            title="立即将此预设回答推送到浮窗预览"
+                          >
+                            <Zap size={11} /> 试推浮窗
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-chip"
+                            onClick={() => {
+                              setQaStatusMsg(null);
+                              setEditingQaRule(rule);
+                              setEditingQaKeywordsText(rule.keywords.join(", "));
+                              focusQaEditor();
+                            }}
+                          >
+                            <Pencil size={11} /> 编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-chip"
+                            disabled={qaSaving}
+                            onClick={async () => {
+                              const nextCfg = {
+                                ...qaDraft,
+                                rules: qaDraft.rules.filter((r) => r.id !== rule.id),
+                              };
+                              await saveQuickQaPatch(nextCfg, `已删除固定问答「${rule.title}」`);
+                            }}
+                            title="删除规则"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      </div>
+                      {rule.trigger_description && (
+                        <div style={{ fontSize: 11.5, color: "#a5f3fc" }}>
+                          语义场景：{rule.trigger_description}
+                        </div>
+                      )}
+                      {rule.keywords.length > 0 && (
+                        <div style={{ fontSize: 11.5, color: "#7dd3fc" }}>
+                          参考词：{rule.keywords.join(" / ")}
+                        </div>
+                      )}
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--text-secondary)",
+                          whiteSpace: "pre-wrap",
+                          maxHeight: 68,
+                          overflow: "hidden",
+                        }}
+                      >
+                        {rule.answer}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
           {tab === "skills" && (
             <>
               <div
@@ -1753,15 +2532,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="modal-footer">
-          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            配置保存在本地数据目录 · 密钥独立存于 OS 凭据管理器
+          <span
+            style={{
+              fontSize: 11.5,
+              color: editingQaRule ? "#fcd34d" : "var(--text-muted)",
+            }}
+          >
+            {editingQaRule
+              ? "检测到正在编辑固定问答：点击「保存规则并立即生效」或右侧「保存设置」均可直接保存"
+              : "配置保存在本地数据目录 · 密钥独立存于 OS 凭据管理器"}
           </span>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn-ghost" onClick={onClose}>
               取消
             </button>
-            <button className="btn-primary" onClick={handleSave} disabled={saving}>
-              <Check size={14} /> {saving ? "保存中..." : "保存设置"}
+            <button className="btn-primary" onClick={handleSave} disabled={saving || qaSaving}>
+              <Check size={14} /> {saving || qaSaving ? "保存中..." : "保存设置"}
             </button>
           </div>
         </div>

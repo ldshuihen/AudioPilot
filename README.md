@@ -38,13 +38,17 @@
 
 ### 4. 桌面透明浮窗 HUD (`src/components/OverlayHud.tsx`)
 - **顶置轻量透明浮窗**：实时同步流式字幕与模型回答，独立小巧字号高信息密度展示。
+- **顶部固定提问展示（可开关）**：支持在浮窗顶部固定显示识别到的提问者原话（命中固定问答时自动置顶显示，长答案滚动时提问栏保持固定，并支持一键改用大模型重答）。
+- **无边框 8 方向自由拖拽拉伸与顺滑缩放**：支持鼠标拖拽浮窗四边与四角自由调整宽高（自动持久化窗口尺寸），同时支持右上角锚定缩放（`-` / `100%` / `+` 与 `Ctrl + 滚轮`）与一键 **最大化 / 还原**（或双击顶栏切换）。
 - **防录屏保护与鼠标穿透**：支持开启 Windows 窗口内容保护（共享屏幕/录屏时隐藏浮窗），支持通过按钮或全局快捷键 `Ctrl+Shift+P` 切换鼠标穿透。
-- **顺滑缩放与最大化**：右上角锚定缩放（`-` / `100%` / `+` 与 `Ctrl + 滚轮`），附带一键 **最大化 / 还原** 按钮（也可双击浮窗顶栏切换）。
 
-### 5. 简历画像、DeepSeek 深度完善与 Skills 提示词工作台 (`resume.rs`, `skills.rs`)
+### 5. 固定问答直出、简历画像与 Skills 提示词工作台 (`quick_qa.rs`, `resume.rs`, `skills.rs`)
+- **固定问答直出（独立 0 温度语义路由器 + 0ms 热键秒出）**：
+  - 本地独立保存于 `quick_qa.json`（绝不打包上传，预设答案正文绝不发送给大模型）。
+  - 支持 **独立 0 温度语义路由器**（`qwen3-asr-flash` 转写 + 本地专有名词/谐音模糊匹配 + 隔离 `qwen-plus` 非思考语义意图理解分类 + 实时流二次拦截兜底）：命中即秒出本地预设标准稿，未命中则纯净转发主模型正常回答；同时支持内联语义直判、纯关键词拦截以及 `Alt+1`～`Alt+9` 全局热键 / 快捷按钮 0ms 秒出。
 - **个人简历上传解析**：支持 **PDF**（纯 Rust）、**Word**（`.docx` 纯 Rust 解析 + `.doc` Windows Word COM 兜底）、**TXT / Markdown**。
 - **专属简历画像与简历优化**：一键提取结构化「专属简历画像」并自动拼装进 System Prompt；内置 **DeepSeek 深度完善简历**（Markdown 预览/编辑/复制/导出 `.md`/一键同步回画像）。
-- **Skills 技能系统与完整提示词预览**：标准 `<data_dir>/skills/<id>/SKILL.md` 目录管理，内置多套预设系统提示词与默认 Skills，支持在设置页折叠展开 **「预览完整生效提示词」**（含字数与 Token 估算），并支持 **「仅留当前 / 保留历史」** 两种上下文策略。
+- **Skills 技能系统与完整提示词预览**：标准 `<data_dir>/skills/<id>/SKILL.md` 目录管理，内置多套预设系统提示词与默认 Skills（含 `english-reply` 全英文面试回答技能，配合中英自动语种识别），支持在设置页折叠展开 **「预览完整生效提示词」**（含字数与 Token 估算），并支持 **「仅留当前 / 保留历史」** 两种上下文策略。
 
 ---
 
@@ -55,6 +59,7 @@
 | `Alt + Shift + R` | 开始 / 停止录音 | 任意窗口前台下全局生效 |
 | `Alt + Shift + S` | 手动立即切句回答 | 录音/边播边录答中立即截断当前句并送入大模型 |
 | `Ctrl + Shift + P` | 切换浮窗鼠标穿透 | 开关桌面浮窗的点击穿透状态 |
+| `Alt + 1` ~ `Alt + 9` | 固定问答 0ms 秒出 | 按规则绑定的热键直接将本地预设回答推至浮窗（热键可自定义） |
 
 ---
 
@@ -80,6 +85,7 @@
   - `audiopilot.db`：SQLite 会话消息与音频块数据库
   - `skills/`：自定义与内置 `SKILL.md` 目录
   - `resume_profile.json`：解析后的简历原文、专属画像与优化结果
+  - `quick_qa.json`：本地固定问答规则与预设答案（仅存于本机数据目录）
 
 ---
 
@@ -102,7 +108,7 @@ AudioPilot/
 ├── src-tauri/                    # Rust + Tauri v2 后端
 │   ├── src/
 │   │   ├── audio/                # engine / playback / aup / vad / resampler / ring_buffer / encoder / meter / summary / device
-│   │   ├── ai/                   # pipeline / qwen / deepseek / native_audio / asr_cascade / resume / skills / tts / secrets
+│   │   ├── ai/                   # pipeline / qwen / deepseek / native_audio / asr_cascade / quick_qa / resume / skills / tts / secrets
 │   │   ├── storage/              # db / repo / block_store
 │   │   ├── commands.rs           # Tauri IPC 命令集合
 │   │   ├── config.rs             # 配置结构与预设
